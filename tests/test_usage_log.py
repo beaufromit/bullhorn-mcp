@@ -12,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,24 +27,10 @@ from bullhorn_mcp.auth import AuthenticationError, BullhornAuth
 from bullhorn_mcp.client import BullhornAPIError, BullhornClient
 from bullhorn_mcp.duplicates import CandidateProfile, default_match_config
 
+from tests.conftest import USAGE_TOKEN as TOKEN, usage_rows as _rows
+
 # Captured at import, before the autouse fixture redirects it for each test.
 _REAL_DEFAULT_DB_PATH = usage_log._default_db_path
-
-# Shared with tests/test_call_context.py and tests/test_server_cr51.py, which import them.
-TOKEN = "bullhorn_mcp.call_context.get_access_token"
-
-
-def _rows():
-    """Every stored row as a dict, read through a separate connection that is closed again."""
-    with closing(sqlite3.connect(str(usage_log.db_path()))) as conn:
-        conn.row_factory = sqlite3.Row
-        return [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM api_calls ORDER BY hour_utc, user, tool, kind, method, endpoint, status"
-            )
-        ]
-
 
 def _hold_write_lock():
     """A second connection holding the database's write lock, as another process would."""
@@ -96,6 +81,59 @@ def _hold_write_lock():
 )
 def test_endpoint_family_parametrised(endpoint, family):
     assert usage_log.endpoint_family(endpoint) == family
+
+
+@pytest.mark.parametrize(
+    "endpoint, family",
+    [
+        ("/search/SecretCo", "search/{other}"),
+        ("/query/jane_doe", "query/{other}"),
+        ("/meta/Zzz1", "meta/{other}"),
+        ("/entity/Zzz1/1", "entity/{other}/{id}"),
+        ("/entityFiles/Zzz1/1", "entityFiles/{other}/{id}"),
+        ("/file/Zzz1/1/raw", "file/{other}/{id}/raw"),
+        # Nothing to replace when the path has no entity segment.
+        ("/settings", "settings"),
+    ],
+)
+def test_endpoint_family_unknown_entity_replaces_the_entity_segment(endpoint, family):
+    assert usage_log.endpoint_family(endpoint, unknown_entity=True) == family
+
+
+# Bullhorn's own answers to made-up and real entities (live, read-only GETs, 2026-12-08).
+UNKNOWN_QUERY = (404, {"errorMessage": "Unknown entity 'Zzz1'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404})
+UNKNOWN_SEARCH = (400, {"errorMessage": "Unknown search entity Zzz1.", "errorMessageKey": "errors.searchUnknownEntity", "errorCode": 400})
+UNKNOWN_FILE = (400, {"errorMessage": "Invalid value 'Zzz1' for 'entityName' must be one of [Appointment, Candidate, JobOrder]"})
+BAD_QUERY = (400, {"errorMessage": "Bad Query: {0}", "errorMessageKey": "errors.badSearchQuery"})
+
+
+@pytest.mark.parametrize(
+    "status, body, expected",
+    [
+        (*UNKNOWN_QUERY, True),
+        (*UNKNOWN_SEARCH, True),
+        (*UNKNOWN_FILE, True),
+        (*BAD_QUERY, False),
+        # The words in a body only count on a 400 or 404.
+        (200, UNKNOWN_QUERY[1], False),
+        (500, UNKNOWN_QUERY[1], False),
+    ],
+)
+def test_unknown_entity_reads_bullhorns_answer(status, body, expected):
+    assert usage_log._unknown_entity(httpx.Response(status, json=body)) is expected
+
+
+def test_unknown_entity_never_raises():
+    class Broken:
+        status_code = 404
+
+        @property
+        def text(self):
+            raise RuntimeError("body not readable")
+
+    assert usage_log._unknown_entity(None) is False
+    assert usage_log._unknown_entity(Broken()) is False
+    assert usage_log._unknown_entity(object()) is False
 
 
 def test_record_upserts_count():
@@ -242,6 +280,61 @@ def test_locked_database_does_not_hold_up_other_threads():
 
     assert elapsed < 1.0, f"8 records took {elapsed:.2f}s on a locked database"
     assert sum(usage_log._pending.values()) == 8
+
+
+def test_count_added_while_another_thread_writes_is_written_by_that_thread(monkeypatch):
+    """A record that arrives while the connection is in use is skipped by its own thread
+    (the lock is held) and picked up by the writing thread's second look. Nothing stays held."""
+    real_connection = usage_log._connection
+    nested = []
+
+    def connection_with_a_late_arrival():
+        if not nested:
+            nested.append(1)
+            # Runs while the writer holds _lock, as a second thread's record would.
+            usage_log.record("rest", "GET", "/search/JobOrder", 200)
+            assert sum(usage_log._pending.values()) == 1
+        return real_connection()
+
+    monkeypatch.setattr(usage_log, "_connection", connection_with_a_late_arrival)
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+
+    assert usage_log._pending == {}
+    assert sorted((r["endpoint"], r["count"]) for r in _rows()) == [("search/Candidate", 1), ("search/JobOrder", 1)]
+
+
+def test_flush_gives_up_after_a_failed_write_instead_of_going_round(monkeypatch):
+    attempts = []
+
+    def broken():
+        attempts.append(1)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(usage_log, "_connection", broken)
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    usage_log._flush(wait=True)
+
+    assert len(attempts) == 2  # one per call, no loop
+    assert sum(usage_log._pending.values()) == 1
+
+
+def test_not_yet_saved_counts_only_held_requests_in_the_date_range(monkeypatch):
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    today = usage_log._now_utc().date()
+    other = _hold_write_lock()
+    try:
+        usage_log.record("rest", "GET", "/search/Candidate", 200)
+        last_year = today.replace(year=today.year - 1, day=1)
+        past = usage_log.report(last_year, last_year, ["day"], "UTC")
+        monkeypatch.setattr(usage_log, "_retry_at", 0.0)
+        current = usage_log.report(today, today, ["day"], "UTC")
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+
+    assert past["total"] == 0
+    assert "not_yet_saved" not in past
+    assert current["not_yet_saved"] == 1
 
 
 def test_report_writes_held_counts_first_and_says_when_it_cannot(monkeypatch):
@@ -537,6 +630,48 @@ def test_client_request_with_recording_off_succeeds_and_writes_nothing(rest_clie
 
     assert usage_log._pending == {}
     assert not target.parent.exists()
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "path, answer, family, status",
+    [
+        ("/query/Zzz1", UNKNOWN_QUERY, "query/{other}", "404"),
+        ("/search/SecretCo", UNKNOWN_SEARCH, "search/{other}", "400"),
+        ("/entityFiles/jane_doe/1", UNKNOWN_FILE, "entityFiles/{other}/{id}", "400"),
+        # A bad query on a real entity keeps its endpoint: only Bullhorn's "unknown" answer hides it.
+        ("/search/Candidate", BAD_QUERY, "search/Candidate", "400"),
+    ],
+)
+def test_made_up_entity_bullhorn_rejects_is_not_stored(rest_client, mock_session, path, answer, family, status):
+    respx.get(f"{mock_session.rest_url}{path}").mock(return_value=httpx.Response(answer[0], json=answer[1]))
+
+    with pytest.raises(BullhornAPIError):
+        rest_client._request("GET", path)
+
+    assert _counts() == {("rest", "GET", family, status): 1}
+
+
+@respx.mock
+def test_made_up_entity_rejected_on_the_retry_and_on_multipart_is_not_stored(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}/query/Zzz1").mock(
+        side_effect=[httpx.Response(401), httpx.Response(UNKNOWN_QUERY[0], json=UNKNOWN_QUERY[1])]
+    )
+    respx.put(f"{mock_session.rest_url}/file/Zzz1/1/raw").mock(
+        return_value=httpx.Response(UNKNOWN_FILE[0], json=UNKNOWN_FILE[1])
+    )
+    with patch.object(rest_client, "_refresh_after_401", return_value=mock_session):
+        with pytest.raises(BullhornAPIError):
+            rest_client._request("GET", "/query/Zzz1")
+    with pytest.raises(BullhornAPIError):
+        rest_client._request_multipart("PUT", "/file/Zzz1/1/raw", MULTIPART_FILES)
+
+    assert _counts() == {
+        # The 401 carries no verdict on the entity, so that one row keeps the name as sent.
+        ("rest", "GET", "query/Zzz1", "401"): 1,
+        ("rest_retry", "GET", "query/{other}", "404"): 1,
+        ("rest", "PUT", "file/{other}/{id}/raw", "400"): 1,
+    }
 
 
 @respx.mock

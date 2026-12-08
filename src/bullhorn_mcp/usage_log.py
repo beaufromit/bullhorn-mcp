@@ -46,6 +46,12 @@ _ID_SEGMENT = re.compile(r"\d+(,\d+)*")
 # in a path is caller text (an email, a phrase) and is stored as `{other}`.
 _NAME_SEGMENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
 _OTHER_SEGMENT = "{other}"
+# How Bullhorn says the entity in the path does not exist (seen live 2026-12-08,
+# read-only GETs, compared in lower case): `errors.unknownEntity` (404 on /query,
+# /meta, /entity), `errors.searchUnknownEntity` (400 on /search) and "Invalid
+# value '...' for 'entityName'" (400 on /entityFiles and /file). A bad query on
+# a real entity is a different message (`errors.badSearchQuery`).
+_UNKNOWN_ENTITY_MARKS = ("unknownentity", "for 'entityname'")
 # Sorts lexically in time order, so range filters and MIN() work on the text.
 _HOUR_FMT = "%Y-%m-%dT%H:00Z"
 
@@ -180,47 +186,68 @@ def _flush(wait: bool) -> None:
     """Write the held counts to the database. Never raises.
 
     `wait=False` is the request path: it returns at once if another thread is
-    writing (that thread or the next request writes our count) or if a write
-    failed within the last _RETRY_AFTER_S. `wait=True` (report, exit) queues
-    for the connection and always tries. A failed write puts the counts back.
+    writing or if a write failed within the last _RETRY_AFTER_S. `wait=True`
+    (report, exit) queues for the connection and always tries. A failed write
+    puts the counts back.
+
+    A count added while another thread is writing is written by that thread:
+    after it lets go of the connection it looks again and goes round once more
+    if anything is held. So with a working database nothing stays in memory
+    once the last `record` has returned. After a failed write it does not go
+    round again; the counts wait for the next request, report or exit.
     """
-    global _retry_at, _fault_logged
-    if not wait and _time.monotonic() < _retry_at:
-        return
-    if not _lock.acquire(blocking=wait):
-        return
-    try:
-        with _pending_lock:
-            batch = dict(_pending)
-            _pending.clear()
-        if not batch:
+    while True:
+        if not wait and _time.monotonic() < _retry_at:
+            return
+        if not _lock.acquire(blocking=wait):
             return
         try:
-            conn = _connection()
-            with conn:
-                conn.executemany(_UPSERT, [(*row, count) for row, count in batch.items()])
-        except Exception as exc:
-            with _pending_lock:
-                for row, count in batch.items():
-                    _pending[row] = _pending.get(row, 0) + count
-            _retry_at = _time.monotonic() + _RETRY_AFTER_S
-            if not _is_busy(exc):
-                _close_connection()
-            if not _fault_logged:
-                _fault_logged = True
-                # The message is SQLite's or the OS's own; it holds no request data.
-                _logger.warning(
-                    "API usage log: could not write to the database, holding counts in memory "
-                    "and retrying (logged once until it recovers): %s", exc,
-                )
-        else:
-            if _fault_logged:
-                _fault_logged = False
-                _logger.warning("API usage log: database is writable again, held counts written.")
-    except Exception:
-        pass
-    finally:
-        _lock.release()
+            written = _write_held()
+        except Exception:
+            return
+        finally:
+            _lock.release()
+        if not written:
+            return
+        with _pending_lock:
+            if not _pending:
+                return
+
+
+def _write_held() -> bool:
+    """Write everything held now in one transaction. Call under _lock.
+
+    Returns False if the write failed (the counts are put back), else True.
+    """
+    global _retry_at, _fault_logged
+    with _pending_lock:
+        batch = dict(_pending)
+        _pending.clear()
+    if not batch:
+        return True
+    try:
+        conn = _connection()
+        with conn:
+            conn.executemany(_UPSERT, [(*row, count) for row, count in batch.items()])
+    except Exception as exc:
+        with _pending_lock:
+            for row, count in batch.items():
+                _pending[row] = _pending.get(row, 0) + count
+        _retry_at = _time.monotonic() + _RETRY_AFTER_S
+        if not _is_busy(exc):
+            _close_connection()
+        if not _fault_logged:
+            _fault_logged = True
+            # The message is SQLite's or the OS's own; it holds no request data.
+            _logger.warning(
+                "API usage log: could not write to the database, holding counts in memory "
+                "and retrying (logged once until it recovers): %s", exc,
+            )
+        return False
+    if _fault_logged:
+        _fault_logged = False
+        _logger.warning("API usage log: database is writable again, held counts written.")
+    return True
 
 
 @atexit.register
@@ -229,7 +256,18 @@ def _flush_at_exit() -> None:
     _flush(wait=True)
 
 
-def endpoint_family(endpoint: str) -> str:
+def _unknown_entity(response: Any) -> bool:
+    """True when Bullhorn's response says the entity in the path does not exist. Never raises."""
+    try:
+        if response is None or response.status_code not in (400, 404):
+            return False
+        text = response.text.lower()
+        return any(mark in text for mark in _UNKNOWN_ENTITY_MARKS)
+    except Exception:
+        return False
+
+
+def endpoint_family(endpoint: str, unknown_entity: bool = False) -> str:
     """Reduce a request path to its family, e.g. `/entity/Candidate/123` to `entity/Candidate/{id}`.
 
     The query string is dropped and at most 4 segments are kept. ID segments
@@ -238,9 +276,12 @@ def endpoint_family(endpoint: str) -> str:
     39 letters, digits or underscores); any other segment becomes `{other}`.
     So no record IDs, query values, addresses or phrases are stored.
 
-    The entity segment comes from a tool argument. A made-up name that has the
-    shape of a real one (`NotAnEntity`) is still stored as written and makes
-    its own row; only text that cannot be a name is replaced.
+    The entity (the second segment) comes from a tool argument and is the only
+    caller text in a path. With `unknown_entity` (Bullhorn answered that the
+    entity does not exist) it is stored as `{other}` too, so a made-up name of
+    the right shape (`NotAnEntity`) makes no row of its own. What is left: a
+    made-up name whose request gets no such answer (no response at all, a 5xx,
+    a 401) is stored as written.
     """
     path = str(endpoint).split("?", 1)[0]
     segments = [s for s in path.split("/") if s]
@@ -252,6 +293,8 @@ def endpoint_family(endpoint: str) -> str:
             family.append(segment)
         else:
             family.append(_OTHER_SEGMENT)
+    if unknown_entity and len(family) > 1:
+        family[1] = _OTHER_SEGMENT
     return "/".join(family)
 
 
@@ -259,14 +302,15 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def record(kind: str, method: str, endpoint: str, status: Any) -> None:
+def record(kind: str, method: str, endpoint: str, status: Any, response: Any = None) -> None:
     """Count one HTTP request sent to Bullhorn. Never raises, never waits on the database.
 
     Does nothing unless `enable()` has been called (the MCP server does that).
 
-    The count is added in memory and written straight away when the database is
-    free. If it is locked or failing, the count stays in memory and is written
-    with a later request, before a report, or when the process exits.
+    The count is added in memory and written straight away: by this thread, or
+    by the thread that is writing at that moment. If the database is locked or
+    failing, the count stays in memory and is written with a later request,
+    before a report, or when the process exits.
 
     Args:
         kind: `rest`, `rest_retry` (the resend after a 401) or `auth`.
@@ -275,6 +319,8 @@ def record(kind: str, method: str, endpoint: str, status: Any) -> None:
             auth names `oauth/authorize`, `oauth/token`, `login`. Never pass an
             auth URL: it carries credentials.
         status: HTTP status code, or `error` when no response arrived.
+        response: The REST response, when there is one. It is only read to see
+            whether Bullhorn said the entity does not exist (see `endpoint_family`).
     """
     if not _enabled:
         return
@@ -285,7 +331,7 @@ def record(kind: str, method: str, endpoint: str, status: Any) -> None:
             call_context.current_tool.get(),
             str(kind),
             str(method).upper(),
-            endpoint_family(endpoint),
+            endpoint_family(endpoint, _unknown_entity(response)),
             str(status),
         )
         global _lost
@@ -323,8 +369,8 @@ def report(start_date: date, end_date: date, group_by: list[str], tz: str) -> di
     boundaries are exact in that zone, daylight saving included.
     `tracking_started` is the earliest recorded hour, in `tz` and in the same
     form as an `hour` label. Counts held in memory are written first; if the
-    database would not take them, `not_yet_saved` gives how many requests the
-    totals are missing. `not_counted` gives how many were dropped since the
+    database would not take them, `not_yet_saved` gives how many requests in
+    the date range the totals are missing. `not_counted` gives how many were dropped since the
     process started because too many were held. Both keys appear only when
     non-zero. Raises ValueError for an unknown group key and sqlite3.Error if
     the database cannot be read; the caller turns both into error responses.
@@ -352,7 +398,7 @@ def report(start_date: date, end_date: date, group_by: list[str], tz: str) -> di
         earliest = conn.execute("SELECT MIN(hour_utc) FROM api_calls").fetchone()[0]
 
     with _pending_lock:
-        not_yet_saved = sum(_pending.values())
+        held = dict(_pending)
         not_counted = _lost
 
     # The time work is done once per distinct hour, not once per row: a year
@@ -373,6 +419,11 @@ def report(start_date: date, end_date: date, group_by: list[str], tz: str) -> di
         group = tuple(values[k] for k in keys)
         totals[group] = totals.get(group, 0) + count
         total += count
+
+    # Held counts outside the date range are not missing from these totals.
+    not_yet_saved = sum(
+        count for row, count in held.items() if start_date <= _local(row[0], zone).date() <= end_date
+    )
 
     rows = [{**dict(zip(keys, group)), "count": totals[group]} for group in sorted(totals)]
     result: dict[str, Any] = {

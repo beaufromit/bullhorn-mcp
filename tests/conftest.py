@@ -1,9 +1,31 @@
 """Shared test fixtures."""
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 from bullhorn_mcp.config import BullhornConfig
 from bullhorn_mcp.auth import BullhornAuth, BullhornSession
 from bullhorn_mcp.client import BullhornClient
+
+
+# API usage log (CR51) helpers shared by test_usage_log, test_call_context and test_server_cr51.
+# call_context reads the token through its own get_access_token, so patch that use site.
+USAGE_TOKEN = "bullhorn_mcp.call_context.get_access_token"
+
+
+def usage_rows():
+    """Every stored usage row as a dict, read through a separate connection that is closed again."""
+    from bullhorn_mcp import usage_log
+
+    with closing(sqlite3.connect(str(usage_log.db_path()))) as conn:
+        conn.row_factory = sqlite3.Row
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM api_calls ORDER BY hour_utc, user, tool, kind, method, endpoint, status"
+            )
+        ]
 
 
 @pytest.fixture(autouse=True)

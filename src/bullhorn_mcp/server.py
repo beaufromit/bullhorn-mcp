@@ -5272,7 +5272,7 @@ def get_api_usage(
     Args:
         start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
         end_date: Last day, YYYY-MM-DD, inclusive. Default: today.
-        group_by: Keys to group by, any of hour, day, week, month, user, tool, kind, endpoint, status. Default: ["day"].
+        group_by: Keys to group by, as a list or one comma-separated string, any of hour, day, week, month, user, tool, kind, endpoint, status. Default: ["day"].
         timezone: IANA zone name that sets the day boundaries. Default: Europe/Dublin.
     """
     refused = _usage_admin_error()

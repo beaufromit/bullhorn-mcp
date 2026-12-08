@@ -23,7 +23,7 @@ from bullhorn_mcp import call_context, server, usage_log
 from bullhorn_mcp.auth import BullhornAuth
 from bullhorn_mcp.client import BullhornClient
 
-from tests.test_usage_log import TOKEN, _rows
+from tests.conftest import USAGE_TOKEN as TOKEN, usage_rows as _rows
 
 REST = "https://rest99.bullhornstaffing.com/rest-services/abc123"
 ADMIN = "Admin@Example.com"
@@ -736,27 +736,37 @@ class TestEndToEnd:
         assert json.loads(refused.content[0].text)["error"] == "not_authorized"
 
     def test_e2e_caller_text_in_entity_is_not_stored(self, real_client):
-        """A tool's entity argument reaches the request path; free text in it never reaches the table."""
-        entity = "Candidate/jane.doe@example.com/Secret Co"
+        """A tool's entity argument reaches the request path. Neither free text nor a made-up
+        name that Bullhorn rejects reaches the table. Bodies are Bullhorn's own (live, 2026-12-08)."""
+        calls = [
+            ("search_entities", {"entity": "Candidate/jane.doe@example.com/Secret Co", "query": "id:1"}),
+            ("query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}),
+            ("search_entities", {"entity": "SecretCo", "query": "id:1"}),
+            ("query_entities", {"entity": "jane_doe", "where": "id=1"}),
+        ]
 
         async def run():
             async with fastmcp.Client(server.mcp) as c:
-                await c.call_tool("search_entities", {"entity": entity, "query": "id:1"}, raise_on_error=False)
-                await c.call_tool(
-                    "query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}, raise_on_error=False
-                )
+                for tool, args in calls:
+                    await c.call_tool(tool, args, raise_on_error=False)
+
+        def unknown(request):
+            if "/search/" in request.url.path:
+                return httpx.Response(400, json={
+                    "errorMessage": "Unknown search entity X.",
+                    "errorMessageKey": "errors.searchUnknownEntity", "errorCode": 400,
+                })
+            return httpx.Response(404, json={
+                "errorMessage": "Unknown entity 'X'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404,
+            })
 
         with respx.mock(assert_all_called=False) as router:
-            router.route(host="rest99.bullhornstaffing.com").mock(
-                return_value=httpx.Response(400, json={"errorMessage": "Unknown entity"})
-            )
+            router.route(host="rest99.bullhornstaffing.com").mock(side_effect=unknown)
             asyncio.run(run())
-            assert router.calls.call_count >= 2
+            assert router.calls.call_count >= len(calls)
 
         endpoints = {r["endpoint"] for r in _rows()}
         assert endpoints
-        for endpoint in endpoints:
-            assert "jane" not in endpoint and "Secret" not in endpoint and "Zzz" not in endpoint
-            assert all(seg in ("{id}", "{other}") or seg.isidentifier() for seg in endpoint.split("/")), endpoint
-        assert "search/Candidate/{other}/{other}" in endpoints
-        assert "query/{other}" in endpoints
+        assert endpoints <= {"search/{other}", "search/{other}/{other}/{other}", "query/{other}", "meta/{other}",
+                             "meta/{other}/{other}/{other}"}
+        assert {"search/{other}", "query/{other}"} <= endpoints
