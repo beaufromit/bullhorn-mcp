@@ -6,9 +6,10 @@ case Bullhorn starts charging for API access.
 
 - One SQLite counter table, one row per (UTC hour, user, tool, kind, method,
   endpoint family, status), incremented by an UPSERT per request. Kept indefinitely.
-- `record` never raises and never waits on a busy database: it sits on every
-  Bullhorn request, so a logging fault must not become a tool fault. A count
-  that cannot be written is held in memory and written with a later one.
+- `record` never raises and never waits for a locked database or for another
+  thread: it sits on every Bullhorn request, so a logging fault must not become
+  a tool fault. It does at most _MAX_ROUNDS short writes. A count that is not
+  written then is held in memory and written with a later one.
 - Recording is off until the MCP server switches it on with `enable()` (owner,
   2026-12-08). A script or snippet that only builds a `BullhornClient` counts
   nothing and creates no file.
@@ -46,12 +47,22 @@ _ID_SEGMENT = re.compile(r"\d+(,\d+)*")
 # in a path is caller text (an email, a phrase) and is stored as `{other}`.
 _NAME_SEGMENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
 _OTHER_SEGMENT = "{other}"
-# How Bullhorn says the entity in the path does not exist (seen live 2026-12-08,
-# read-only GETs, compared in lower case): `errors.unknownEntity` (404 on /query,
-# /meta, /entity), `errors.searchUnknownEntity` (400 on /search) and "Invalid
-# value '...' for 'entityName'" (400 on /entityFiles and /file). A bad query on
-# a real entity is a different message (`errors.badSearchQuery`).
-_UNKNOWN_ENTITY_MARKS = ("unknownentity", "for 'entityname'")
+# How Bullhorn says the entity in the path is not one it knows (seen live
+# 2026-12-08, read-only GETs). The JSON body's `errorMessageKey` is one of:
+# - `errors.unknownEntity` (404 on /query, /meta, /entity) or
+#   `errors.searchUnknownEntity` (400 on /search), for a made-up name in
+#   Bullhorn's own form, e.g. `SecretCo`;
+# - `errors.badCommand` (400, "Unknown or badly structured command"), for a
+#   name in any other form, e.g. `jane_doe` or `candidate`. A real entity gets
+#   this too when the rest of the path is wrong (an unknown association), and
+#   is then stored as `{other}` as well.
+# /entityFiles and /file send no key, only the message in _UNKNOWN_FILE_ENTITY.
+# The key is compared whole and the message from its start, because Bullhorn
+# repeats caller text inside other messages ("Invalid field 'unknownEntity'").
+# Other errors on a real entity carry other keys (`errors.badSearchQuery`,
+# `errors.missingParameter`, `errors.invalidField`, `errors.entityNotFound`).
+_UNKNOWN_ENTITY_KEYS = frozenset({"errors.unknownEntity", "errors.searchUnknownEntity", "errors.badCommand"})
+_UNKNOWN_FILE_ENTITY = re.compile(r"Invalid value '.*' for 'entityName' must be one of ", re.DOTALL)
 # Sorts lexically in time order, so range filters and MIN() work on the text.
 _HOUR_FMT = "%Y-%m-%dT%H:00Z"
 
@@ -72,6 +83,10 @@ _UPSERT = (
 # How long a write may wait for another process's lock on the file. Kept tiny:
 # the write runs on the request path. A count that misses is not lost (below).
 _BUSY_MS = 50
+# Most writes one `record` call makes: its own, then one more for counts that
+# arrived while it wrote. It bounds how long other requests' counts can keep a
+# request thread busy.
+_MAX_ROUNDS = 2
 # After a failed write, requests skip the database for this long.
 _RETRY_AFTER_S = 1.0
 # Most distinct counter rows held in memory while the database is unavailable.
@@ -192,11 +207,16 @@ def _flush(wait: bool) -> None:
 
     A count added while another thread is writing is written by that thread:
     after it lets go of the connection it looks again and goes round once more
-    if anything is held. So with a working database nothing stays in memory
-    once the last `record` has returned. After a failed write it does not go
-    round again; the counts wait for the next request, report or exit.
+    if anything is held. On the request path it stops after _MAX_ROUNDS writes,
+    so steady traffic from other threads cannot keep one request thread writing.
+    Counts that arrive during its last write, and all counts after a failed
+    write, wait for the next request, report or exit.
     """
+    rounds = 0
     while True:
+        if not wait and rounds >= _MAX_ROUNDS:
+            return
+        rounds += 1
         if not wait and _time.monotonic() < _retry_at:
             return
         if not _lock.acquire(blocking=wait):
@@ -261,8 +281,12 @@ def _unknown_entity(response: Any) -> bool:
     try:
         if response is None or response.status_code not in (400, 404):
             return False
-        text = response.text.lower()
-        return any(mark in text for mark in _UNKNOWN_ENTITY_MARKS)
+        body = response.json()
+        if not isinstance(body, dict):
+            return False
+        if body.get("errorMessageKey") in _UNKNOWN_ENTITY_KEYS:
+            return True
+        return bool(_UNKNOWN_FILE_ENTITY.match(str(body.get("errorMessage") or "")))
     except Exception:
         return False
 
@@ -277,11 +301,13 @@ def endpoint_family(endpoint: str, unknown_entity: bool = False) -> str:
     So no record IDs, query values, addresses or phrases are stored.
 
     The entity (the second segment) comes from a tool argument and is the only
-    caller text in a path. With `unknown_entity` (Bullhorn answered that the
-    entity does not exist) it is stored as `{other}` too, so a made-up name of
-    the right shape (`NotAnEntity`) makes no row of its own. What is left: a
-    made-up name whose request gets no such answer (no response at all, a 5xx,
-    a 401) is stored as written.
+    caller text in a path. With `unknown_entity` (Bullhorn answered that it
+    does not know the entity or the command, see _UNKNOWN_ENTITY_KEYS) it is
+    stored as `{other}` too, so a made-up name of the right shape
+    (`NotAnEntity`, `jane_doe`) makes no row of its own. What is left: a
+    made-up name whose request fails with none of those answers (no response
+    at all, a 5xx, a 401, or any other error Bullhorn gives before it looks at
+    the entity) is stored as written.
     """
     path = str(endpoint).split("?", 1)[0]
     segments = [s for s in path.split("/") if s]
@@ -303,14 +329,15 @@ def _now_utc() -> datetime:
 
 
 def record(kind: str, method: str, endpoint: str, status: Any, response: Any = None) -> None:
-    """Count one HTTP request sent to Bullhorn. Never raises, never waits on the database.
+    """Count one HTTP request sent to Bullhorn. Never raises, never waits for a lock.
 
     Does nothing unless `enable()` has been called (the MCP server does that).
 
     The count is added in memory and written straight away: by this thread, or
-    by the thread that is writing at that moment. If the database is locked or
-    failing, the count stays in memory and is written with a later request,
-    before a report, or when the process exits.
+    by the thread that is writing at that moment. This thread makes at most
+    _MAX_ROUNDS short writes. A count stays in memory, and is written with a
+    later request, before a report, or when the process exits, if the database
+    is locked or failing, or if it arrived during another thread's last write.
 
     Args:
         kind: `rest`, `rest_retry` (the resend after a 401) or `auth`.

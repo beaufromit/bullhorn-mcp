@@ -104,7 +104,12 @@ def test_endpoint_family_unknown_entity_replaces_the_entity_segment(endpoint, fa
 UNKNOWN_QUERY = (404, {"errorMessage": "Unknown entity 'Zzz1'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404})
 UNKNOWN_SEARCH = (400, {"errorMessage": "Unknown search entity Zzz1.", "errorMessageKey": "errors.searchUnknownEntity", "errorCode": 400})
 UNKNOWN_FILE = (400, {"errorMessage": "Invalid value 'Zzz1' for 'entityName' must be one of [Appointment, Candidate, JobOrder]"})
+BAD_COMMAND = (400, {"errorMessage": "Unknown or badly structured command: /query/jane_doe.", "errorMessageKey": "errors.badCommand"})
 BAD_QUERY = (400, {"errorMessage": "Bad Query: {0}", "errorMessageKey": "errors.badSearchQuery"})
+# Bullhorn repeats caller text in its messages: fields=unknownEntity on a real entity.
+ECHOED_FIELD = (400, {"errorMessage": "Invalid field 'unknownEntity' at position 1.", "errorMessageKey": "errors.invalidField", "errorCode": 400})
+MISSING_PARAMETER = (400, {"errorMessage": "Missing parameter where.", "errorMessageKey": "errors.missingParameter", "errorCode": 400})
+NOT_FOUND = (404, {"errorMessage": "Entity not found.", "errorMessageKey": "errors.entityNotFound", "errorCode": 404})
 
 
 @pytest.mark.parametrize(
@@ -113,7 +118,15 @@ BAD_QUERY = (400, {"errorMessage": "Bad Query: {0}", "errorMessageKey": "errors.
         (*UNKNOWN_QUERY, True),
         (*UNKNOWN_SEARCH, True),
         (*UNKNOWN_FILE, True),
+        (*BAD_COMMAND, True),
         (*BAD_QUERY, False),
+        (*ECHOED_FIELD, False),
+        (*MISSING_PARAMETER, False),
+        (*NOT_FOUND, False),
+        # Caller text that only looks like an answer: the key decides, and the file message from its start.
+        (400, {"errorMessage": "Invalid field 'errors.badCommand' at position 1.", "errorMessageKey": "errors.invalidField"}, False),
+        (400, {"errorMessage": "Bad Query: Invalid value 'x' for 'entityName' must be one of [a]", "errorMessageKey": "errors.badSearchQuery"}, False),
+        (400, ["errors.unknownEntity"], False),
         # The words in a body only count on a 400 or 404.
         (200, UNKNOWN_QUERY[1], False),
         (500, UNKNOWN_QUERY[1], False),
@@ -132,6 +145,7 @@ def test_unknown_entity_never_raises():
             raise RuntimeError("body not readable")
 
     assert usage_log._unknown_entity(None) is False
+    assert usage_log._unknown_entity(httpx.Response(404, text="errors.unknownEntity, not JSON")) is False
     assert usage_log._unknown_entity(Broken()) is False
     assert usage_log._unknown_entity(object()) is False
 
@@ -301,6 +315,30 @@ def test_count_added_while_another_thread_writes_is_written_by_that_thread(monke
 
     assert usage_log._pending == {}
     assert sorted((r["endpoint"], r["count"]) for r in _rows()) == [("search/Candidate", 1), ("search/JobOrder", 1)]
+
+
+def test_request_thread_stops_writing_other_threads_counts_after_two_rounds(monkeypatch):
+    """Counts keep arriving during every write: the request thread writes twice and returns,
+    and what arrived during its last write waits for the next request."""
+    real_connection = usage_log._connection
+    writes = []
+
+    def connection_with_steady_arrivals():
+        writes.append(1)
+        usage_log._pending[("2026-12-08T10:00Z", "(none)", "(none)", "rest", "GET", f"search/E{len(writes)}", "200")] = 1
+        return real_connection()
+
+    monkeypatch.setattr(usage_log, "_connection", connection_with_steady_arrivals)
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+
+    assert len(writes) == usage_log._MAX_ROUNDS == 2
+    assert [k[5] for k in usage_log._pending] == ["search/E2"]
+    assert sorted(r["endpoint"] for r in _rows()) == ["search/Candidate", "search/E1"]
+
+    # A report (and the exit hook) is not limited: it writes until nothing is held.
+    monkeypatch.setattr(usage_log, "_connection", real_connection)
+    usage_log._flush(wait=True)
+    assert usage_log._pending == {}
 
 
 def test_flush_gives_up_after_a_failed_write_instead_of_going_round(monkeypatch):
@@ -636,11 +674,18 @@ def test_client_request_with_recording_off_succeeds_and_writes_nothing(rest_clie
 @pytest.mark.parametrize(
     "path, answer, family, status",
     [
+        # Each path is paired with the answer Bullhorn gave to that form of name (live, 2026-12-08).
         ("/query/Zzz1", UNKNOWN_QUERY, "query/{other}", "404"),
         ("/search/SecretCo", UNKNOWN_SEARCH, "search/{other}", "400"),
         ("/entityFiles/jane_doe/1", UNKNOWN_FILE, "entityFiles/{other}/{id}", "400"),
-        # A bad query on a real entity keeps its endpoint: only Bullhorn's "unknown" answer hides it.
+        ("/query/jane_doe", BAD_COMMAND, "query/{other}", "400"),
+        ("/search/candidate", BAD_COMMAND, "search/{other}", "400"),
+        ("/entity/jane_doe/1", BAD_COMMAND, "entity/{other}/{id}", "400"),
+        # Errors on a real entity keep its endpoint: only Bullhorn's "unknown" answers hide it.
         ("/search/Candidate", BAD_QUERY, "search/Candidate", "400"),
+        ("/entity/Candidate/173063", ECHOED_FIELD, "entity/Candidate/{id}", "400"),
+        ("/query/JobOrder", MISSING_PARAMETER, "query/JobOrder", "400"),
+        ("/entity/JobOrder/999999999", NOT_FOUND, "entity/JobOrder/{id}", "404"),
     ],
 )
 def test_made_up_entity_bullhorn_rejects_is_not_stored(rest_client, mock_session, path, answer, family, status):

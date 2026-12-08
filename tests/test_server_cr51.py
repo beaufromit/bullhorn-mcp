@@ -737,7 +737,10 @@ class TestEndToEnd:
 
     def test_e2e_caller_text_in_entity_is_not_stored(self, real_client):
         """A tool's entity argument reaches the request path. Neither free text nor a made-up
-        name that Bullhorn rejects reaches the table. Bodies are Bullhorn's own (live, 2026-12-08)."""
+        name that Bullhorn rejects reaches the table. Each name gets the answer Bullhorn gave
+        to that form of name on read-only GETs (2026-12-08): `errors.unknownEntity` /
+        `errors.searchUnknownEntity` for a name in Bullhorn's own form (`SecretCo`), and
+        `errors.badCommand` for any other form (`jane_doe`, a path with spaces or slashes)."""
         calls = [
             ("search_entities", {"entity": "Candidate/jane.doe@example.com/Secret Co", "query": "id:1"}),
             ("query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}),
@@ -751,13 +754,19 @@ class TestEndToEnd:
                     await c.call_tool(tool, args, raise_on_error=False)
 
         def unknown(request):
-            if "/search/" in request.url.path:
+            path = request.url.path
+            if not path.endswith("/SecretCo"):
                 return httpx.Response(400, json={
-                    "errorMessage": "Unknown search entity X.",
+                    "errorMessage": f"Unknown or badly structured command: {path}.",
+                    "errorMessageKey": "errors.badCommand",
+                })
+            if "/search/" in path:
+                return httpx.Response(400, json={
+                    "errorMessage": "Unknown search entity SecretCo.",
                     "errorMessageKey": "errors.searchUnknownEntity", "errorCode": 400,
                 })
             return httpx.Response(404, json={
-                "errorMessage": "Unknown entity 'X'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404,
+                "errorMessage": "Unknown entity 'SecretCo'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404,
             })
 
         with respx.mock(assert_all_called=False) as router:

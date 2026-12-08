@@ -1,8 +1,8 @@
-# Review: Sprint 47 (CR51) review cycle 1 fixes: endpoint segments that are not IDs or name-shaped stored as `{other}`, non-blocking `record` with in-memory held counts and an exit flush, server-only recording via `usage_log.enable()` in `main()`, `tracking_started` in the report zone, string `group_by`, 0600 database file, lazy FastMCP import in `call_context`, test fixes
+# Review: Sprint 47 (CR51) review cycle 2 fixes: the writing thread goes round again for counts that arrive while it writes, `not_yet_saved` limited to the report's date range, the entity segment stored as `{other}` when Bullhorn answers that the entity does not exist, `group_by` string form documented, stale plan notes and test count, shared test helpers moved to conftest
 
-**Commit:** c165877
+**Commit:** 2ecd0ff
 **Date:** 2026-12-08
-**Files changed:** 12
+**Files changed:** 11
 
 ## CRITICAL
 
@@ -10,17 +10,16 @@ None.
 
 ## MODERATE
 
-None.
+- **M1: The unknown-entity check misses Bullhorn's usual answer to a made-up name, so `jane_doe` (the cycle 2 m3 example) is still stored as written, and the tests mock a response Bullhorn does not give** — src/bullhorn_mcp/usage_log.py `_UNKNOWN_ENTITY_MARKS`, `_unknown_entity`; tests/test_usage_log.py `test_made_up_entity_bullhorn_rejects_is_not_stored`; tests/test_server_cr51.py `test_e2e_caller_text_in_entity_is_not_stored`; CR51.md, README.md, IMPLEMENTATION-PLAN.md P5, `endpoint_family` docstring.
+  Live, read-only GETs on 2026-12-08: Bullhorn answers `errors.unknownEntity` / `errors.searchUnknownEntity` only for a capitalised name with no underscore (`Zzz1`, `SecretCo`, `JaneDoe`). A name that starts with a lower-case letter or contains an underscore gets a 400 with `errors.badCommand` ("Unknown or badly structured command: /query/jane_doe."). Seen on `/query/jane_doe`, `/query/Jane_Doe`, `/query/joborder`, `/search/jane_doe`, `/search/candidate`, `/meta/jane_doe`, `/entity/jane_doe/1`, `/entity/candidate/1`. None of these match a mark, so `_unknown_entity` returns False and the name is stored as written. Only `/entityFiles` and `/file` answer `jane_doe` with "for 'entityName'".
+  So m3 is fixed only for names in Bullhorn's own CamelCase form. A lower-case or snake_case name, which is the likelier shape for a person's name typed into an entity argument (`jane_doe`, `janedoe`), still creates a row that is never pruned.
+  The documents state that the remaining gap is only "no response, a 5xx, a 401". That is wrong: an ordinary 400 `errors.badCommand` also leaves the name in place.
+  The tests do not catch this because they give `/query/jane_doe` (the E2E `query_entities` call, and the `query_entities` / `search_entities` respx side effect) an `errors.unknownEntity` or `errors.searchUnknownEntity` body. The E2E docstring says "Bodies are Bullhorn's own (live, 2026-12-08)", but Bullhorn does not return those bodies for those paths. The tests pass because of a mocked response Bullhorn does not send. This is a new class of issue: the documented live-API blind spot, where the mock encodes an unverified assumption.
 
 ## MINOR
 
-- **m1: Counts are held in memory during normal concurrent use too, not only when the database is locked or failing** — src/bullhorn_mcp/usage_log.py `_flush`, `record`. A thread that holds `_lock` writes only the batch it took when it started. A count added by a second thread after that has to wait: its non-blocking `acquire` fails and it returns. If no other request follows, the count stays in `_pending` until the next request, a report, or exit, and it is lost if the process is killed. The `_flush` docstring says "that thread or the next request writes our count", but the thread that holds the lock does not write it. The README presents holding as something that happens only "If the database is locked or failing".
-- **m2: `not_yet_saved` is not limited to the report's date range** — src/bullhorn_mcp/usage_log.py `report`. It sums every held count, whatever its hour. A report on a past range can then say its totals are missing requests that fall outside that range. The docstring says it "gives how many requests the totals are missing".
-- **m3: A made-up entity name with a Bullhorn-name shape is still stored and still adds a row** — src/bullhorn_mcp/usage_log.py `endpoint_family`. Review M1 is partly fixed. Free text with spaces, `@` or `.` is replaced, but a name-shaped argument (`jane_doe`, `SecretCo`, `Zzz1`, `Zzz2`, ...) is kept as written, and every distinct value makes a new row that is never pruned. This is documented in CR51.md, P5 and the README, but the owner has not explicitly accepted it as a residual of M1.
-- **m4: The `group_by` argument description does not mention that a string is accepted** — src/bullhorn_mcp/server.py `get_api_usage`. The schema now allows `list[str] | str`, and the plan's P9 and CR51.md describe the comma-separated string form. The Args text still describes only a list of keys (default `["day"]`).
-- **m5: Stale build notes in IMPLEMENTATION-PLAN.md** — the Sprint 47 build-notes bullet "`hour_utc` format is `YYYY-MM-DDTHH:00Z` ... `tracking_started` returns it as stored (UTC)" was not updated for m2. The "Noticed, not changed" bullet still says a long report makes "requests wait, none are lost", but with the non-blocking `_flush` requests no longer wait.
-- **m6: Recorded test count is stale** — IMPLEMENTATION-PLAN.md "Expected test count after Sprint 47" still gives 1,821 passing. The suite at c165877 passes 1,853 (`.venv/bin/pytest -q`, 2026-12-08).
-- **m7: Test modules import helpers from another test module** — tests/test_call_context.py and tests/test_server_cr51.py import `TOKEN` / `_rows` from `tests.test_usage_log`. This removes the duplication flagged in m12 but makes two test files depend on a third and load all of its imports (respx, duplicate retrieval, the client). Shared helpers in this repo otherwise live in `tests/conftest.py`.
+- **m1: An echoed field name can hide a real entity** — src/bullhorn_mcp/usage_log.py `_unknown_entity`. The marks are matched anywhere in the response text, and Bullhorn echoes caller text in some 400 messages. Live: `GET /entity/Candidate/173063?fields=unknownEntity` and `GET /meta/Candidate?fields=unknownEntity` both return 400 "Invalid field 'unknownEntity' at position 1.", and `_unknown_entity` returns True for them. A field argument containing `unknownEntity` on a real entity therefore stores the entity as `{other}`. The count is kept and only attribution is lost. The comment above `_UNKNOWN_ENTITY_MARKS` says only Bullhorn's "entity does not exist" answers match.
+- **m2: The request thread that is writing has no limit on how long it keeps writing** — src/bullhorn_mcp/usage_log.py `_flush`. With `wait=False`, the thread that holds `_lock` goes round again whenever `_pending` is non-empty after a successful write. If other threads keep recording, that one request thread keeps writing their counts before its own tool call can return. The module docstring and `record` say recording "never waits on a busy database", and the README says "Recording never holds up a tool". Under steady concurrent traffic, one request can be held up by other requests' writes.
 
 ## Verdict
 
