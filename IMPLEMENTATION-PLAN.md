@@ -189,7 +189,7 @@ For per-sprint technical detail, see the individual sprint sections below.
 | Sprint 44 | **COMPLETE** (reviewed, 3 cycles; tagged v0.0.59 at 1,546 tests, 2026-11-20) | CR45: one upload ticket system for any file (tools renamed to `request_file_upload`, `get_file_upload`, `show_upload_box`; `candidate_id` hint becomes `entity` / `entity_id`), new `attach_file` tool for six entities with the `type` label checked against the tenant's file type settings, CV tools refuse non-CV files; plus Sprint 43 carried fixes F1 to F10. FR-24, NFR-9 Amendment, US-53, US-54. 1,526 tests passing, 43 tools. Target v0.0.59. |
 | Sprint 45 | **COMPLETE** (2026-11-24, reviewed 3 cycles, 1,628 tests, tagged v0.0.60, deployed 2026-11-25) | CR49: `create_job` defaults the job start date to today (Irish date) and both job tools store a start date as midnight America/New_York, accepting `YYYY-MM-DD` or epoch ms; `tzdata` added. FR-13 Amendment, US-55. Target v0.0.60. |
 | Sprint 46 | **COMPLETE** (2026-11-25, reviewed 3 cycles, 1,705 tests, tagged v0.0.61, pushed, deployed 2026-12-08, T46.9 passed) | CR50: upload box always offered (F1), file descriptions capped at 500 on every response plus new `get_file_text` tool (F2, tool 44), next_steps follow the hint (F3), `attach_cv` reports type (F4), `attach_file` echoes description (F5), wording (F6), box URI rename (F7). FR-24, FR-15 Amendment, US-56. Target v0.0.61. |
-| Sprint 47 | **BUILT** (2026-12-08, 1,821 tests at the build, 1,943 after review cycle 4's fixes, local commits, not pushed, review in progress) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
+| Sprint 47 | **BUILT** (2026-12-08, 1,821 tests at the build, 1,943 after review cycle 4's fixes, local commits, **not pushed, not tagged: review STOPPED at the 5-cycle safety valve 2026-12-08, 6 minors open, owner decision needed**) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
 | Sprint 48 | **PLANNED** (2026-12-08) | CR52: Amplify-equivalent activity estimate. Own SQLite activity log (tool calls, update-tool field counts, MCP shortlists) plus Teams meetings and Sendouts read live from Bullhorn; admin-only `get_amplify_estimate` (tool 46). v0.0.63. |
 
 ### Sprint 15 post-tag regression note
@@ -4797,7 +4797,7 @@ After the owner deploys v0.0.61 and reconnects the connector in Cowork and on th
 
 Previous: Sprint 45's measured count. Planned: about 12 (T46.1) + 12 (T46.2) + 6 (T46.3) + 6 (T46.4) + 4 (T46.5) + 3 (T46.6) + 3 (T46.7) + 1 (T46.8), about 47, plus edited existing tests. **To be measured, not predicted.** Previous: 1,628 (Sprint 45). Added 73 in `tests/test_server_cr50.py` (T46.1/T46.2: 40, T46.3/T46.4/T46.6 hint/T46.7: 22, T46.5/T46.6 wording: 10, T46.8 E2E: 1); about 15 existing tests edited (pins for `written["file"]` type, `attach_file` description, the box URI, the fallback text, the tool count). **Actual: 1,701 passing, 0 failing.** Review cycle 1 fixes removed 1 test and added 5: **1,705 passing, 0 failing.** Tag v0.0.61 after the review cycle.
 
-## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - BUILT 2026-12-08 (local commit, not pushed, review pending)
+## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - BUILT 2026-12-08, REVIEW STOPPED at the 5-cycle safety valve (local commits, not pushed, not tagged)
 
 **Change request:** CR51.md (APPROVED 2026-12-08; owner approved all assumptions; no backup or export in scope)
 **PRD requirement:** FR-25; NFR-8 (one new tool)
@@ -4921,6 +4921,62 @@ Noticed, not changed:
 - `tracking_started` is a UTC hour while the rows are in the chosen timezone. (Changed by review m2: it is now in the chosen timezone.)
 - Any process that imports the client now records, so read-only live scripts on a dev machine create and fill a usage database in that machine's home directory unless `BULLHORN_USAGE_DB` is set. (Changed by the owner, review O1: recording is off unless the server's `main()` switches it on.)
 - The main server test file still cannot be named in a shell command on the dev machine (privacy plugin, m12); its two-line change (tool count 45, `get_api_usage` registered) was made with the Edit tool and ran in the full suite.
+
+### Review (2026-12-08, 5 cycles, STOPPED at the safety valve, not pushed)
+
+**Owner's Step 0 decision:** fix all MINOR issues, including those raised by later cycles; dismiss nothing. Reviewers: cycle 1 Fable, cycles 2 and 3 Opus, cycles 4 and 5 Fable, each a fresh subagent.
+
+**State at the stop:** HEAD `ef97af1` plus this docs commit, all local. Nothing pushed, no v0.0.62 tag. 1,943 tests pass. Cycle 5 found no CRITICAL and no MODERATE, but 6 minors, and under the owner's decision minors must be fixed, so the 5-cycle valve applies. The 6 minors are not fixed: a fix would be unreviewed.
+
+**Cycle 1 (`4941b99`, the build): 0 CRITICAL, 2 MODERATE, 13 MINOR. Fixed in `c165877`.**
+- M1 caller text stored in the `endpoint` column: non-name segments became `{other}` (rule replaced again in cycles 2 to 4).
+- M2 `record` waited 5 s on a locked database and lost the count: counts are now added in memory and written without waiting (50 ms busy timeout); a failed write keeps them for later.
+- m1 string `group_by` bypassed the envelope: a string is now one key or a comma-separated list.
+- m2 `tracking_started` in UTC: now in the report's zone, same form as an `hour` label.
+- m3 report cost per row: time labels worked out once per hour (measured on 503,700 rows: 8.9 s to 1.7 s).
+- m4 one WARNING per request during a fault: one per fault; the report shows `not_yet_saved` / `not_counted`.
+- m5 database file mode: created 0600 before WAL is switched on.
+- m6 `client.py` / `auth.py` imported FastMCP: `call_context` imports it on use.
+- m7 admin gate keyed on `email`: unchanged (owner-approved, CR51 assumption 2); the README now states the trade-off.
+- m8 outside-tools test: now sends a real client request with no tool and no token.
+- m9 E2E under the stdio bypass: new E2E over real HTTP with bearer tokens against `server.mcp`, admin and non-admin.
+- m10 unclosed test connection, m11 test port race (pre-bound socket handed to uvicorn), m12 mid-file imports and duplicated helpers, m13 plan P7 text: fixed.
+- **O1 (owner, 2026-12-08, added during the run): recording is server-only.** `usage_log.enable()` in `main()`; off by default. Covered by cycles 2 to 5.
+
+**Cycle 2 (`c165877`): 0 CRITICAL, 0 MODERATE, 7 MINOR. Fixed in `2ecd0ff`.**
+- m1 counts held during normal concurrent use: the writing thread looks again after it lets go of the connection.
+- m2 `not_yet_saved` not limited to the date range: now counts only held requests in range.
+- m3 made-up name-shaped entity still stored: entity stored as `{other}` when Bullhorn answered "unknown entity" (replaced in cycle 4).
+- m4 `group_by` description, m5 stale build notes, m6 stale test count, m7 helpers imported from another test module (moved to `tests/conftest.py`): fixed.
+
+**Cycle 3 (`2ecd0ff`): 0 CRITICAL, 1 MODERATE, 2 MINOR. Fixed in `53217b0`.**
+- M1 the unknown-entity check missed `errors.badCommand` (Bullhorn's answer to `jane_doe`), and the tests mocked answers Bullhorn does not give: key added, bodies corrected (replaced in cycle 4).
+- m1 an echoed field name could hide a real entity: the key compared whole (removed in cycle 4).
+- m2 the writing request thread had no limit: at most 2 writes per request.
+
+**Cycle 4 (`53217b0`): 0 CRITICAL, 1 MODERATE, 3 MINOR. Fixed in `ef97af1`.**
+- M1 on `errors.badCommand` the real entity was hidden and the caller text kept (`search_notes` puts an unchecked filter ID in the path): the answer-reading rule was removed. A name is now stored only once Bullhorn has accepted it in a 2xx request in this process (P5). `client.py` is back to its build state.
+- m1 documents understated when a real entity becomes `{other}`, m2 file-endpoint comment and test body, m3 stale `_unknown_entity` docstring: the text and code they describe were removed.
+
+**Cycle 5 (`ef97af1`): 0 CRITICAL, 0 MODERATE, 6 MINOR. OPEN, not fixed (safety valve).**
+- m1: a 2xx on a fixed path adds its words (`token`, `parseToCandidate`, `fileTypeList,clientCorporationFileTypeList`) to `_accepted_names`; the comment says the set only holds real Bullhorn names. Not private data.
+- m2: `test_e2e_caller_text_in_a_tool_argument_is_not_stored` shares one database across its three failure modes, so rounds 2 and 3 prove less than round 1.
+- m3: the README states the rule without the fixed-path exception.
+- m4: CR51.md dropped the "not probed on PUT or POST" note while the claim became absolute. The rule rests on Bullhorn never answering 2xx to a path with a made-up name (the reviewer's read-only GETs found none).
+- m5: the E2E docstring says `errors.badCommand` is the live answer to all its paths; `/search/SecretCo` gets `errors.searchUnknownEntity`.
+- m6: PRD FR-25 / US-57 do not mention `{other}` or the cost of the new rule (a failed request before its names have succeeded in the process is stored as e.g. `search/{other}`). PRD.md was not changed: this is the owner's wording.
+
+**Questions for the owner:**
+1. Accept the endpoint rule from cycle 4 (names stored only after a 2xx in this process; failures before that show `{other}`), and amend FR-25 to say so (m6)? Or prefer another trade-off?
+2. Fix cycle 5's m1 to m5 and run a sixth review, or accept them as logged and push?
+3. `search_notes` passes `entity_filter["id"]` into the request path without checking it is a number (found by cycle 4, outside this sprint). Follow-up CR?
+
+**Learnings:**
+- Trace every value that reaches a request path to its tool argument before designing a rule about "caller text". The entity was assumed to be the only one; the `search_notes` filter ID was not checked and cost two cycles.
+- Do not build on Bullhorn's error answers. Four answer forms were found for "unknown entity" across cycles 2 to 4 (`errors.unknownEntity`, `errors.searchUnknownEntity`, `errors.badCommand`, `errors.invalidEnumParam`), each by a later reviewer's live probe. A rule that needs only "did Bullhorn answer 2xx" held.
+- A mock body is a live-API claim. Capture the whole live answer for the exact path being mocked (a truncated print hid `errors.invalidEnumParam`).
+- With "fix all minors", prose is the main source of new findings. State a rule once in the code and keep the other documents to one sentence.
+- Live read-only checks during the review: `main()`-enabled recording counted startup and tool requests (temp database); a client-only script created no file; the real `~/.local/state/bullhorn-mcp/api-usage.sqlite3` was never created.
 
 ### Expected test count after Sprint 47
 
