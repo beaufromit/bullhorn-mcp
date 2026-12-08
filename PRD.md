@@ -327,6 +327,27 @@ The MCP shall provide a `people_search_perplexity` tool for finding people (cand
 - Read tools that return file attachments shall return at most the first 500 characters of each file's description, marked as truncated with its full length (CR50). Bullhorn's stored description is never changed.
 - `get_file_text(entity, entity_id, file_id)` shall return one attached file's full description text, in pages when it is long, so no detail is lost to the truncation (CR50).
 
+### FR-25: Bullhorn API Usage Log (CR51)
+
+- The server shall record every HTTP request it sends to Bullhorn: REST requests, the retry after a 401, and each authentication/login request (including each regional redirect hop). A request that fails before a response is still recorded, with status `error`.
+- Each record shall carry the UTC hour, the signed-in user (Entra email, lowercased, or `(none)`), the MCP tool that triggered it (or `(none)`), the kind (`rest`, `rest_retry`, `auth`), the HTTP method, the endpoint family with IDs removed (e.g. `search/Candidate`) and the status.
+- Records shall be kept indefinitely as hourly counts. History starts at deploy; there is no backfill.
+- `get_api_usage(start_date?, end_date?, group_by?, timezone?)` shall report totals over an inclusive date range (default the last 7 days), grouped by any of hour, day, week (ISO, Monday start), month, user, tool, kind, endpoint and status, in the given timezone (default Europe/Dublin), and shall say when tracking started.
+- Only emails listed in `BULLHORN_USAGE_ADMINS` may call `get_api_usage` over HTTP; any other caller, including one with no token, gets `not_authorized`. Over stdio the tool is allowed.
+- Recording shall never block or fail a tool. The log counts only what the server process sends, not calls from other scripts or integrations that use the same Bullhorn API user.
+
+### FR-26: Amplify-Equivalent Activity Estimate (CR52)
+
+- The server shall keep its own activity log, separate from FR-25's, recording one event per MCP tool call (UTC time, user email, tool, success), the number of fields each successful `update_record` / `update_job` call wrote, and the job of each shortlist call that created at least one JobSubmission.
+- `get_amplify_estimate(start_date?, end_date?, group_by?, timezone?)` shall report estimated Bullhorn Amplify activities per skill over an inclusive date range (default the last 7 days), grouped by any of day, week (ISO, Monday start), month and user, in the given timezone (default Europe/Dublin):
+  - Chat: 2 for each distinct (user, day) with at least one successful MCP tool call.
+  - Enrich Standard: fields written by `update_record` and `update_job`, divided by 5,000 (fractional).
+  - Match: 1 for each distinct (job, day) with at least one candidate shortlisted by the MCP.
+  - Transcribe: Teams meetings in the Bullhorn calendar that have ended and have a candidate or client contact linked, counted once per meeting for its organiser, 1 per started 30-minute block of scheduled length, 0 under 5 minutes. Read from Bullhorn at report time, for all consultants and any past period.
+  - Present: 2 per Bullhorn Sendout (CV sent), for the sending user. Read from Bullhorn at report time.
+- Enrich Advanced, Audit, Screen, Outreach and Live Transcribe are not counted. No currency price is applied.
+- Access is admin-only, with the same `BULLHORN_USAGE_ADMINS` list and stdio rule as FR-25.
+
 ## 7. Non-Functional Requirements
 
 ### NFR-1: No Destructive Operations
@@ -376,6 +397,7 @@ The startup tool-description enrichment (the `## Field reference` block appended
 - Entity-specific tools shall carry a curated, capped field set for their own entity (full detail). Generic tools that span all entities (`search_entities`, `query_entities`, `update_record`, `get_entity_fields`) shall carry only a compact field-name subset per entity plus a pointer to `get_entity_fields` for the full list.
 - Full per-entity field discovery shall remain available on demand via `get_entity_fields`; trimming the startup payload must not remove any capability.
 - The guidance to call `get_entity_fields` for the full field list shall also appear in the static (pre-enrichment) docstrings of the generic tools, so it survives the enrichment's graceful-fallback path.
+- CR51 and CR52 each add one tool (`get_api_usage`, `get_amplify_estimate`); their description cost shall be measured with `scripts/measure_descriptions.py` and stay within this budget.
 
 ### NFR-9: Upload Ticket Security and File Retention (CR41)
 
@@ -592,6 +614,16 @@ As a consultant, I want to attach a cover letter, reference, contract, fee agree
 **US-56: Read a file's text only when I need it**
 As a consultant, I want Claude to see only a short preview of each attached file's text when it reads a record, and to fetch one file's full text when the task needs it, so that a record with many CVs or contracts doesn't flood or break the chat, and no detail is out of reach.
 - **Acceptance**: Every file a read returns (for example `get_company` with `fields="fileAttachments[50](id,name,description)"`; Bullhorn returns only the first 5 files unless the field asks for more) carries at most 500 characters of description, plus `description_truncated: true` and `description_length` when it was cut. `get_file_text` on one of those files returns its whole text (in pages over the page size). The Files tab in Bullhorn is unchanged.
+
+### API Usage
+
+**US-57: See how many Bullhorn API calls we make**
+As an admin, I want to ask Claude how many Bullhorn API calls the MCP made over a period, broken down by user, tool or endpoint, so that I can estimate costs if Bullhorn starts charging for API access.
+- **Acceptance**: After a tool call, `get_api_usage` for today shows the Bullhorn requests that call made, attributed to my email and that tool. A caller not listed in `BULLHORN_USAGE_ADMINS` gets a `not_authorized` error.
+
+**US-58: Compare our usage with Amplify pricing**
+As an admin, I want to ask Claude how many Bullhorn Amplify activities our usage would have used over a period, by skill and by consultant, so that I can compare Amplify against our own tooling.
+- **Acceptance**: After a consultant shortlists two new candidates to one job and updates 3 fields with `update_record`, `get_amplify_estimate` for today shows them with Chat 2, Match 1 and Enrich Standard 0.0006, plus Transcribe and Present from that day's Bullhorn calendar and sendouts. A caller not listed in `BULLHORN_USAGE_ADMINS` gets `not_authorized`.
 
 ### Note Reading and Search
 

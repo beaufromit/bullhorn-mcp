@@ -4,6 +4,19 @@
 
 **Current baseline:** All sprints through Sprint 37B (CR39 apostrophe escaping) are implemented, tested, and tagged. **Sprint 37 (CR36 housekeeping) is COMPLETE, reviewed, and tagged v0.0.48 at 719 tests passing** (2026-09-23). **Sprint 37B (CR39 apostrophe escaping) is COMPLETE, reviewed (1 clean cycle), and tagged v0.0.49 at 720 tests passing** (2026-09-23). **Sprint 38 (CR38 `people_search_perplexity`) is COMPLETE, reviewed, and tagged v0.0.50 at 743 tests passing** (2026-09-23). Sprint 36 (CR37) is COMPLETE: `note_action` on the three list tools, the `/search/Note` empty-route probe, and three enrichment field-selection fixes. 39 MCP tools are present in `server.py` (CR38 added `people_search_perplexity`; CR37 added parameters, not tools). **Sprint 39 (CR40 add_note personReference and company notes) is COMPLETE, reviewed (2 cycles), and tagged v0.0.51 at 762 tests passing** (2026-09-23). **Sprint 40 (CR41 CV upload tickets) is COMPLETE, reviewed (3 cycles), and tagged v0.0.52 at 838 tests passing** (2026-09-29), deployed 2026-09-29; T40.8 live acceptance found CV parsing broken since CR19 and is blocked on CR42. **Sprint 40B (CR42 resume parser parameters) is COMPLETE, reviewed (2 cycles; owner asked for minors fixed too), and tagged v0.0.53 at 843 tests passing** (2026-09-29). T40B.3 live smoke check passed. v0.0.53 is deployed; the T40B.4 (T40.8) re-run created test Candidate 173063 and then crashed on skills, which led to CR43. **Sprint 41 (CR43) is COMPLETE, reviewed (3 cycles; owner asked for minors fixed too), and tagged v0.0.54 at 931 tests passing** (2026-10-02), not deployed (only v0.0.56 is deployed). **Sprint 42 (CR44 part 1, pure scorer) is COMPLETE, reviewed (2 cycles; owner asked for minors fixed too), and tagged v0.0.55 at 1,198 tests passing** (2026-10-02), not deployed. **Sprint 42B (CR44 part 2) is REVIEWED (3 cycles) and tagged v0.0.56 at 1,294 tests (2026-10-06)**, deployed 2026-10-06; its acceptance test failed on the CV write path, which became CR46. **Sprint 42C (CR47 list_tearsheets) is COMPLETE, reviewed (2 cycles), tagged v0.0.57 at 1,306 tests and deployed** (2026-11-11). **Sprint 43 (CR46 acceptance fixes, plus CR48) is COMPLETE, reviewed (5 cycles), tagged v0.0.58 at 1,417 tests, deployed, T43.15 passed** (2026-11-13). 42 MCP tools. **Sprint 44 (CR45 generic file upload and `attach_file`, plus carried fixes F1 to F10) is COMPLETE, reviewed (3 cycles; owner asked for all minors fixed), and tagged v0.0.59 at 1,546 tests passing** (2026-11-20), deployed 2026-11-20, **T44.8 passed** (2026-11-20). 43 tools. CR49 (Sprint 45, v0.0.60) and CR50 (Sprint 46, v0.0.61) are APPROVED and **PLANNED** (replan 2026-11-20). **Sprint 45 (CR49) is COMPLETE, reviewed (3 cycles; owner asked for all minors fixed), and tagged v0.0.60 at 1,628 tests passing** (2026-11-24), deployed 2026-11-25 (one transient REST login 307 right after the restart, then fine); tool count unchanged at 43. T45.6 live check PASSED 2026-11-25. **Sprint 46 (CR50) is COMPLETE, reviewed (3 cycles; owner asked for all minors fixed), and tagged v0.0.61 at 1,705 tests passing** (pushed 2026-11-25), deployed 2026-12-08; 44 tools. **T46.9 PASSED 2026-12-08** (owner accepted).
 
+**Replan validation (2026-12-08, post-CR50; CR51 and CR52):** Re-reconciled PRD, user stories, CRs, and source code. **1,705 tests passing, tagged v0.0.61** (`.venv/bin/pytest -q`: 1705 passed; deployed 2026-12-08, T46.9 passed). No skips, xfails, TODOs, or FIXMEs in `src/` or `tests/`. Findings:
+- **CR51** (Bullhorn API call usage log, `get_api_usage`) is planned as **Sprint 47** (v0.0.62) and **CR52** (Amplify-equivalent activity estimate, `get_amplify_estimate`) as **Sprint 48** (v0.0.63). The owner approved both on 2026-12-08 and asked for them to be planned together. Their PRD amendments (FR-25, FR-26, US-57, US-58, and an NFR-8 line) were applied before the replan (uncommitted until this replan's commit). Code search confirms nothing in either CR is implemented (see each sprint's Current state).
+- **The logs stay separate (owner, 2026-12-08).** CR51 counts API calls for a possible Bullhorn API charge. CR52 estimates what our usage would cost in Amplify activities. They share only an attribution module (tool name, user), the middleware hook and the admin gate, never data (Sprint 47 P1, Sprint 48 P1).
+- Coverage: 35 FRs/NFRs (FR-1 to FR-26, NFR-1 to NFR-9) plus amendments, 60 user stories (US-1 to US-58, plus US-7A and US-15A). FR-25 maps to US-57 and FR-26 to US-58; the NFR-8 line to both sprints' P11/verification. No user stories without a requirement; no discrepancies.
+- Read-only live checks (2026-12-08):
+  - **Appointment, Outlook sync:** a parent row with the candidate/contact references, plus child copies per attendee sharing `appointmentUUID`.
+  - **Appointment, query syntax:** `parentAppointment IS NULL` in `/query` returns 0 rows, so Transcribe filters on references and deduplicates by UUID (Sprint 48 P5).
+  - **Volumes, last 30 days:** 135 Teams meetings with a candidate or contact; 180 Sendouts.
+  - **CorporateUser:** `/query/CorporateUser` returns `email`.
+- FastMCP 3.2.4 checks (scratchpad, not committed): middleware contextvars reach sync tools; a plain `ThreadPoolExecutor` loses them (`duplicate_retrieval.py` needs per-task `copy_context`, Sprint 47 P1). Over real localhost HTTP with a bearer token, the token's email is visible in middleware, the tool and `copy_context` workers (Sprint 47 P2).
+- **Decided at replan, after owner approval (reported to the owner):** an already-shortlisted candidate (a duplicate) does not count as a Match (Sprint 48 P4), and one `get_amplify_estimate` request covers at most 366 days (P9). Recurring Teams meetings are stored one row per occurrence (no recurrence fields set), so no change was needed.
+- Leftovers: none carried (Sprint 43's logged cycle 5 minors were done in Sprint 44 T44.13). m12 stays open, not a task. CR35 still reserved and unspecced. `bha-expired-list-ids.md` still has no PRD requirement.
+
 **Replan validation (2026-11-20, post-CR45; CR49 and CR50):** Re-reconciled PRD, user stories, CRs, and source code. **1,546 tests passing, tagged v0.0.59** (`.venv/bin/pytest -q`: 1546 passed). No skips, xfails, TODOs, or FIXMEs in `src/` or `tests/`. Findings:
 - **CR49** (job start date) is planned as **Sprint 45** (v0.0.60) and **CR50** (upload follow-ups) as **Sprint 46** (v0.0.61), one sprint each (CR50 Q6). Both PRD amendments were applied and pushed before the replan (5c964d5). Code search confirms nothing in either CR is implemented (see each sprint's Current state).
 - Coverage: 33 FRs/NFRs (FR-1 to FR-24, NFR-1 to NFR-9) plus 7 amendments, 58 user stories (US-1 to US-56, plus US-7A and US-15A). FR-13 Amendment maps to US-55 (and the US-25 acceptance line); the two CR50 FR-24 bullets to US-56; CR50 F1 and F7 to the FR-15 Amendment / US-48, US-49; F3 to F6 to FR-24 / US-53, US-54. No user stories without a requirement.
@@ -176,6 +189,8 @@ For per-sprint technical detail, see the individual sprint sections below.
 | Sprint 44 | **COMPLETE** (reviewed, 3 cycles; tagged v0.0.59 at 1,546 tests, 2026-11-20) | CR45: one upload ticket system for any file (tools renamed to `request_file_upload`, `get_file_upload`, `show_upload_box`; `candidate_id` hint becomes `entity` / `entity_id`), new `attach_file` tool for six entities with the `type` label checked against the tenant's file type settings, CV tools refuse non-CV files; plus Sprint 43 carried fixes F1 to F10. FR-24, NFR-9 Amendment, US-53, US-54. 1,526 tests passing, 43 tools. Target v0.0.59. |
 | Sprint 45 | **COMPLETE** (2026-11-24, reviewed 3 cycles, 1,628 tests, tagged v0.0.60, deployed 2026-11-25) | CR49: `create_job` defaults the job start date to today (Irish date) and both job tools store a start date as midnight America/New_York, accepting `YYYY-MM-DD` or epoch ms; `tzdata` added. FR-13 Amendment, US-55. Target v0.0.60. |
 | Sprint 46 | **COMPLETE** (2026-11-25, reviewed 3 cycles, 1,705 tests, tagged v0.0.61, pushed, deployed 2026-12-08, T46.9 passed) | CR50: upload box always offered (F1), file descriptions capped at 500 on every response plus new `get_file_text` tool (F2, tool 44), next_steps follow the hint (F3), `attach_cv` reports type (F4), `attach_file` echoes description (F5), wording (F6), box URI rename (F7). FR-24, FR-15 Amendment, US-56. Target v0.0.61. |
+| Sprint 47 | **PLANNED** (2026-12-08) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
+| Sprint 48 | **PLANNED** (2026-12-08) | CR52: Amplify-equivalent activity estimate. Own SQLite activity log (tool calls, update-tool field counts, MCP shortlists) plus Teams meetings and Sendouts read live from Bullhorn; admin-only `get_amplify_estimate` (tool 46). v0.0.63. |
 
 ### Sprint 15 post-tag regression note
 
@@ -4781,3 +4796,192 @@ After the owner deploys v0.0.61 and reconnects the connector in Cowork and on th
 ### Expected test count after Sprint 46
 
 Previous: Sprint 45's measured count. Planned: about 12 (T46.1) + 12 (T46.2) + 6 (T46.3) + 6 (T46.4) + 4 (T46.5) + 3 (T46.6) + 3 (T46.7) + 1 (T46.8), about 47, plus edited existing tests. **To be measured, not predicted.** Previous: 1,628 (Sprint 45). Added 73 in `tests/test_server_cr50.py` (T46.1/T46.2: 40, T46.3/T46.4/T46.6 hint/T46.7: 22, T46.5/T46.6 wording: 10, T46.8 E2E: 1); about 15 existing tests edited (pins for `written["file"]` type, `attach_file` description, the box URI, the fallback text, the tool count). **Actual: 1,701 passing, 0 failing.** Review cycle 1 fixes removed 1 test and added 5: **1,705 passing, 0 failing.** Tag v0.0.61 after the review cycle.
+
+## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - PLANNED 2026-12-08
+
+**Change request:** CR51.md (APPROVED 2026-12-08; owner approved all assumptions; no backup or export in scope)
+**PRD requirement:** FR-25; NFR-8 (one new tool)
+**User stories:** US-57
+**Dependency:** Sprint 46 complete (v0.0.61, deployed 2026-12-08). Sprint 48 (CR52) reuses this sprint's call-context module, middleware and admin gate, never its data.
+**Risk:** Medium. The hook sits on every Bullhorn request, so a recording bug that raised would break every tool (mitigated: `record` never raises, tested). The new autouse test fixture touches every test. Tool count 44 to 45 (NFR-8).
+
+### Current state (verified by code search and read-only live checks, 2026-12-08)
+
+Nothing in CR51 is implemented: no `usage_log`, `call_context`, `get_api_usage`, `BULLHORN_USAGE_*` or FastMCP middleware anywhere in `src/` (`grep -rn "add_middleware\|ContextVar" src/` empty).
+- **Request sites** (the only HTTP to Bullhorn; no `requests`, `urllib.request` or `AsyncClient` in `src/`; `perplexity.py` excluded):
+  - `client.py` `_request`: first request and the retry after a 401.
+  - `client.py` `_request_multipart`: the same pair.
+  - `auth.py` `_get_auth_code`: one `client.get` inside a loop that follows up to 5 regional redirects by hand.
+  - `auth.py` `_exchange_auth_code`, `_refresh_access_token`, `_rest_login`: one request each.
+- **Tools:** all 44 are plain `def`; the only `async def`s in server.py are the upload HTTP handler helpers, which make no Bullhorn calls. The server is one process (`mcp.run`, systemd `bullhorn-mcp.service`).
+- **Context propagation (checked 2026-12-08 with a throwaway in-memory FastMCP 3.2.4 client):**
+  - A contextvar set in middleware `on_call_tool` is visible inside a sync tool (an AnyIO worker thread).
+  - A plain `ThreadPoolExecutor` loses it in every worker; `copy_context().run` per submit keeps it.
+  - The in-memory client has no token, so `get_access_token()` in middleware was `None` there.
+- **Token visibility over real HTTP (checked 2026-12-08, scratchpad, localhost uvicorn + `StaticTokenVerifier` + bearer token):** `get_access_token()` returns the token's email in `on_call_tool` before and after `call_next`, inside the sync tool, and inside `copy_context().run` pool workers. It returns `None` in plain pool workers.
+- `duplicate_retrieval.py` runs its searches in a plain `ThreadPoolExecutor` (`max_workers=min(8, len(tasks))`).
+- Tool count pinned at 44 in `tests/test_server.py` (`assert len(tools) == 44`) and README line 40.
+- Line endings: `client.py` and `auth.py` are CRLF (match them); `server.py`, `duplicate_retrieval.py` and new files are LF.
+- No TODO, FIXME, skip or xfail in `src/` or `tests/` (2026-12-08). Sprint 43's logged cycle 5 minors were folded into Sprint 44 (T44.13); m12 (Sprint 44 `tests/test_client.py` diff never independently reviewed) stays open, not a task.
+
+### Decisions and assumptions
+
+- **P1 (one shared attribution module, two separate logs).** New `src/bullhorn_mcp/call_context.py` holds:
+  - the tool-name `ContextVar` (default `(none)`);
+  - `current_user()`, which reads `get_access_token()` claims `email` or `preferred_username`, lowercased, and returns `(none)` on any failure;
+  - `submit_with_context(pool, fn, *args)`, which wraps `copy_context().run`, one new context per task.
+  CR51's `usage_log.py` and CR52's `amplify_log.py` both import it but never import each other. That keeps the owner's "two distinct logs" rule: they share who/what, not data.
+- **P2 (user read lazily).** The user is read at record time by `current_user()`, not stored by the middleware. The HTTP check above shows the token is visible everywhere a record can happen (middleware, tool, `copy_context` workers), so one lazy read covers all of them.
+- **P3 (middleware).** `_CallContextMiddleware(Middleware)` in server.py, registered with `mcp.add_middleware` after `mcp = FastMCP(...)`. `on_call_tool` sets the tool name from `context.message.name` and resets it in `finally`. It must not change the result or swallow exceptions.
+- **P4 (hook shape).** `usage_log.record(kind, method, endpoint, status)` is called once per request sent:
+  - in `_request` / `_request_multipart`, after each `client.request` (`rest`, then `rest_retry`), and in an `except httpx.HTTPError` that records `error` and re-raises;
+  - in `auth.py`, after each request line, including every redirect hop in `_get_auth_code`.
+  The auth endpoints are `oauth/authorize`, `oauth/token` (exchange and refresh) and `login`.
+- **P5 (endpoint family).** Strip the leading `/` and drop the query string. Replace each segment made only of digits or comma-separated digits with `{id}`. Keep at most 4 segments. Examples: `entity/Candidate/{id}`, `entity/Candidate/{id}/primarySkills`, `search/Candidate`, `query/CorporateUser`, `entityFiles/Candidate/{id}`, `meta/JobOrder`.
+- **P6 (storage).** SQLite counter table as in CR51.
+  - Path: `BULLHORN_USAGE_DB`, default `~/.local/state/bullhorn-mcp/api-usage.sqlite3`. Opened lazily on the first record, never at import; the env var is read per open so tests can redirect it.
+  - Writes: WAL, `busy_timeout=5000`, an in-process lock, one UPSERT per request. The cached connection is opened with `check_same_thread=False`, because every tool call runs in a different AnyIO worker thread (the lock serialises use). Without it `sqlite3` raises on cross-thread use, `record` swallows the error, and the log would silently undercount.
+  - Status is stored as text (`200`, `401`, `error`).
+  - Any exception is logged at WARNING on the `bullhorn_mcp.usage_log` logger and swallowed.
+- **P7 (report).** `usage_log.report(start_date, end_date, group_by, tz)` converts the local date range to UTC hour bounds and groups in Python with `zoneinfo` (tzdata is a dependency since CR49), so DST is exact. `week` is the ISO week labelled `YYYY-Www`, `month` is `YYYY-MM`, `day` is `YYYY-MM-DD`, `hour` is `YYYY-MM-DD HH:00` local. Rows are capped at 1,000 with `truncated: true`. `tracking_started` is the earliest `hour_utc`, or null.
+- **P8 (admin gate).** `_usage_admin_error()` in server.py returns None or the `not_authorized` envelope:
+  - `MCP_TRANSPORT` is `stdio`: allowed.
+  - Otherwise the caller's `current_user()` must be in `BULLHORN_USAGE_ADMINS` (comma-separated, trimmed, lowercased, read per call). Unset, empty, or `(none)` refuses.
+  Sprint 48 reuses this helper.
+- **P9 (tool args).** `get_api_usage(start_date: str | None = None, end_date: str | None = None, group_by: list[str] | None = None, timezone: str = "Europe/Dublin")`. Defaults: `end_date` is today in `timezone`, `start_date` is `end_date` minus 6 days, `group_by` is `["day"]`. Invalid input gives an `invalid_argument` error envelope naming the bad value:
+  - a date that is not `YYYY-MM-DD`;
+  - start after end;
+  - an unknown group key;
+  - an unknown timezone.
+  It is not added to `TOOL_ENTITY_MAP` (no entity).
+- **P10 (test isolation).** An autouse fixture in `tests/conftest.py` sets `BULLHORN_USAGE_DB` to a per-test `tmp_path` file and resets the module's cached connection. Then no test, old or new, writes to the real database.
+- **P11 (NFR-8).** Measure as in Sprint 46 P7 (offline `mcp.list_tools()`, no enrichment). Target: under +900 characters for `get_api_usage`.
+
+### Tasks
+
+Cite symbols, not line numbers (Sprint 46 learning).
+
+#### T47.1 `call_context.py`
+**Files:** `src/bullhorn_mcp/call_context.py` (new, LF). P1, P2.
+**Tests** (`tests/test_call_context.py`, new, LF): `test_tool_default_none`, `test_current_user_from_email_claim_lowercased`, `test_current_user_falls_back_to_preferred_username`, `test_current_user_none_without_token`, `test_current_user_never_raises` (get_access_token raises), `test_submit_with_context_keeps_tool_in_every_worker` (4 workers, 8 tasks), `test_submit_with_context_new_context_per_task` (no RuntimeError under concurrency).
+
+#### T47.2 `usage_log.py` record and storage
+**Files:** `src/bullhorn_mcp/usage_log.py` (new, LF). P4 to P6. `tests/conftest.py` autouse fixture (P10).
+**Tests** (`tests/test_usage_log.py`, new, LF): `test_endpoint_family_parametrised` (the P5 examples, query string dropped, comma id lists), `test_record_upserts_count`, `test_record_buckets_by_utc_hour`, `test_record_carries_user_and_tool_from_context`, `test_record_never_raises_on_sqlite_error`, `test_db_path_from_env`, `test_db_not_opened_at_import`, `test_parent_dir_created`, `test_concurrent_records_all_counted` (connection opened in one thread, written from several others; every count lands).
+
+#### T47.3 Hooks in client.py and auth.py
+**Files:** `src/bullhorn_mcp/client.py`, `src/bullhorn_mcp/auth.py` (CRLF), `src/bullhorn_mcp/duplicate_retrieval.py` (submit through `submit_with_context`).
+**Tests** (append to `tests/test_usage_log.py`, respx): `test_request_records_rest`, `test_401_then_200_records_rest_401_and_retry_200`, `test_network_error_records_error_and_reraises`, `test_multipart_records_rest`, `test_auth_full_flow_records_each_request` (authorize, token, login), `test_auth_regional_redirect_counts_each_hop` (307 then code redirect = 2 authorize), `test_refresh_records_token_and_login`, `test_duplicate_retrieval_searches_attributed_to_tool` (more than one worker), `test_recording_failure_does_not_break_request` (SQLite failure inside `record` must not change the request's result), `test_auth_records_no_query_string_or_credentials` (the authorize URL and redirect `location` carry the username and password; stored endpoints are `oauth/authorize`, `oauth/token`, `login` only).
+
+#### T47.4 Middleware
+**Files:** `src/bullhorn_mcp/server.py` (P3).
+**Tests** (`tests/test_server_cr51.py`, new, LF, in-memory `fastmcp.Client`): `test_middleware_sets_tool_name_during_call`, `test_middleware_resets_after_call`, `test_middleware_passes_result_unchanged`, `test_middleware_reraises_tool_exception`, `test_calls_outside_tools_record_none`, `test_user_recorded_from_bearer_token_over_http` (localhost streamable HTTP with `StaticTokenVerifier`, as in the Current state check: a tool's Bullhorn call is recorded with the token's email).
+
+#### T47.5 `get_api_usage` tool (tool 45) and report
+**Files:** `src/bullhorn_mcp/usage_log.py` (`report`), `src/bullhorn_mcp/server.py` (tool, `_usage_admin_error`), `README.md` (tool table, 45 tools, env table rows for `BULLHORN_USAGE_ADMINS` and `BULLHORN_USAGE_DB`, a short "API usage log" paragraph), `.env.example` (both, commented), `tests/test_server.py` (tool count 45).
+**Tests** (`tests/test_server_cr51.py`): `test_report_group_by_each_key` (parametrised), `test_report_dublin_day_boundary_summer_and_winter`, `test_report_iso_week_label`, `test_report_multi_key_grouping`, `test_report_row_cap_truncated`, `test_report_tracking_started`, `test_report_empty_range_total_zero`, `test_default_range_last_7_days`, `test_invalid_date_start_after_end_group_key_timezone` (parametrised), `test_admin_allowed`, `test_non_admin_not_authorized`, `test_admins_unset_refuses_http`, `test_http_no_token_refused`, `test_stdio_allowed`, `test_admin_list_trimmed_case_insensitive`, `test_get_api_usage_makes_no_bullhorn_call`.
+
+#### T47.6 End to end and live check
+- E2E (`tests/test_server_cr51.py`): an in-memory client calls `get_job` (respx), then `get_api_usage(group_by=["tool","endpoint"])` as an admin shows `get_job` with `entity/JobOrder/{id}` and count 1.
+- Live (owner present, read-only, dev machine with a temp `BULLHORN_USAGE_DB`): run the server over stdio, call `list_jobs` and `get_job` (51437), then `get_api_usage(group_by=["tool","endpoint","kind"])`. Counts must match the calls made, auth included on a cold start.
+- After deploy (owner): set `BULLHORN_USAGE_ADMINS` on the box and restart. Run one tool in claude.ai, then ask for today's usage by user and tool: the admin's address and that tool appear. A non-admin colleague (if available) gets `not_authorized`.
+
+### Verification
+
+- [ ] Full suite green (`.venv/bin/pytest -q`); prior E2E suites still pass.
+- [ ] The real `~/.local/state/bullhorn-mcp/api-usage.sqlite3` is not created or changed by the test run (P10 holds).
+- [ ] NFR-8 delta recorded (P11).
+- [ ] README and `.env.example` updated; tool count 45 everywhere.
+- [ ] Local commit `feat: CR51 Bullhorn API call usage log (Sprint 47)`; no push. Tag v0.0.62 after the review cycle passes.
+
+### Expected test count after Sprint 47
+
+Previous: 1,705 (Sprint 46). Planned: about 7 (T47.1) + 9 (T47.2) + 10 (T47.3) + 6 (T47.4) + 16 (T47.5, parametrised cases count separately) + 1 (T47.6), about 47. **To be measured, not predicted.**
+
+## Sprint 48: CR52 Amplify-equivalent activity estimate and `get_amplify_estimate` - PLANNED 2026-12-08
+
+**Change request:** CR52.md (APPROVED 2026-12-08; assumptions 1 to 6 approved; Outreach left out)
+**PRD requirement:** FR-26; NFR-8 (one new tool)
+**User stories:** US-58
+**Dependency:** Sprint 47 tagged (v0.0.62): uses `call_context.py`, `_CallContextMiddleware` and `_usage_admin_error`. Never reads `usage_log`.
+**Risk:** Medium. Part B reads live Bullhorn data whose shape was sampled on one 30-day window. The Teams and duplicate-copy rules are heuristics: a meeting whose location and description both lack a Teams marker is missed. Tool count 45 to 46 (NFR-8).
+
+### Current state (verified by code search and read-only live checks, 2026-12-08)
+
+Nothing in CR52 is implemented: no `amplify_log`, `get_amplify_estimate` or `BULLHORN_AMPLIFY_DB` in `src/`.
+- `update_job` and `update_record` each send one payload to `client.update(entity, id, resolved)`. `update_record` may add a computed `name` and may return an error envelope (company reassignment) before writing; `update_job` may return `invalid_start_date` before writing.
+- `shortlist_candidate` returns `format_response(result)` from the create path (`duplicate: true` when it already existed). `shortlist_candidates` returns per-candidate results with `status` `created`, `duplicate` or `error`.
+- **Tool errors take two forms:** a string starting `ERROR:` and a JSON object with a top-level `error` key.
+- **Live Appointment (read-only, 2026-12-08, last 30 days):**
+  - **Copies:** Outlook sync stores a parent row carrying `candidateReference` / `clientContactReference` and `guests`, plus one child copy per Bullhorn attendee. A child has `parentAppointment` set, no references, and the same `appointmentUUID`.
+  - **Counts:** 621 appointments; 282 with a Teams marker (location contains "teams", in several languages, or the description contains `teams.microsoft.com`); 136 of those with a candidate or contact reference, 135 distinct UUIDs.
+  - **Owners:** `owner` is null on 5 of them.
+  - **Query syntax:** `parentAppointment IS NULL` in `/query` returns 0 rows on this tenant, so it cannot be used. `(candidateReference IS NOT NULL OR clientContactReference IS NOT NULL)` works (405 rows over 30 days, before the Teams filter).
+- **Recurring meetings (read-only, last 90 days):** of 281 qualifying Teams rows, none has `recurrenceType` or `recurrenceStyle` set, and the same subjects recur on different dates (up to 10 times). Each occurrence is its own row, so a weekly call counts once per week as intended.
+- **Paging:** `/query/Appointment` with `orderBy=id` paged by 500 returned 961 rows with 961 distinct ids over 90 days.
+- **Live Sendout:** `/query/Sendout` on `dateAdded` works; 180 in 30 days. Fields include `user`, `candidate`, `clientContact`, `jobOrder`.
+- **Live CorporateUser:** `/query/CorporateUser` with `id IN (...)` returns `email`.
+
+### Decisions and assumptions
+
+- **P1 (own log).** `src/bullhorn_mcp/amplify_log.py` (LF) has its own SQLite file: `BULLHORN_AMPLIFY_DB`, default `~/.local/state/bullhorn-mcp/amplify-activity.sqlite3`. It uses the same lazy-open, WAL, lock, `check_same_thread=False` and never-raise mechanics as `usage_log`, written separately (no shared storage helper), so the two logs can change independently. Table `events(ts_utc, user, tool, kind, ok, fields, job_id)`, where `kind` is `call`, `fields` or `match`. Kept indefinitely.
+- **P2 (Chat events).** `_CallContextMiddleware.on_call_tool` appends one `call` event after the tool returns:
+  - `ok=0` when the result text starts with `ERROR:` or parses as a JSON object with a top-level `error` key;
+  - on an exception, `ok=0` and the exception is re-raised.
+  Chat counts only `ok=1` (FR-26) and only real users: user `(none)` (stdio, no token) is not counted. `get_api_usage` and `get_amplify_estimate` themselves are not recorded, so an admin checking usage doesn't count as an active consultant.
+- **P3 (Enrich Standard events).** After a successful `client.update`, `update_job` and `update_record` call `amplify_log.record_fields(len(payload))`, where `payload` is exactly the dict sent (including a computed `name` and a normalised `startDate`). Nothing is recorded on an error envelope or exception.
+- **P4 (Match events).** An event is recorded when a call creates at least one new JobSubmission, one row per call with its `job_id`:
+  - `shortlist_candidate`: the result is not `duplicate: true`;
+  - `shortlist_candidates`: at least one result has `status == "created"`.
+  A duplicate means the candidate was already shortlisted, so the MCP matched nothing new. Match counts distinct (job, local day), assumption 1.
+- **P5 (Transcribe).** `/query/Appointment`, paged by 500 with `orderBy=id`, deduplicated by `id` across pages:
+  - **Filter:** `dateBegin >= start AND dateBegin < end AND dateEnd < now AND isDeleted = false AND (candidateReference IS NOT NULL OR clientContactReference IS NOT NULL)`, with fields `id,appointmentUUID,location,description,dateBegin,dateEnd,owner`.
+  - **Teams marker, client-side:** `location` contains `teams` (case-insensitive) or `description` contains `teams.microsoft.com`.
+  - **Dedupe:** by `appointmentUUID`; a null UUID falls back to `id`.
+  - **Activities:** `0` if under 5 minutes, else `ceil(minutes / 30)`.
+  - **Day and user:** the local date of `dateBegin`; the user is `owner.id`, mapped to email (P7), and a null owner is `(unknown)`.
+- **P6 (Present).** `/query/Sendout` with `dateAdded` in range, paged by 500 with `orderBy=id` and deduplicated by `id`, fields `id,dateAdded,user`. Each counts 2, on the local date of `dateAdded`, for `user.id`, mapped to email.
+- **P7 (user join).** One `/query/CorporateUser` with `id IN (...)` (batched by 100), fields `id,email`, lowercased. An id with no email reports as `user:<id>`. Part A users are already emails.
+- **P8 (tool).** `get_amplify_estimate(start_date=None, end_date=None, group_by=None, timezone="Europe/Dublin")`.
+  - **Defaults and validation:** the same defaults and validation as `get_api_usage`, except `group_by` keys are `day`, `week`, `month`, `user` (default `["month"]`).
+  - **Rows:** `{<keys>, chat, enrich_standard, match, transcribe, present, total}`. `enrich_standard` is rounded to 4 decimals in output only; totals are computed before rounding.
+  - **Also returned:** a `totals` row, `mcp_tracking_started` (earliest Part A event or null), and a fixed `notes` list (not counted: Enrich Advanced, Audit, Screen, Outreach, Live Transcribe; Chat sees only MCP tool use; Transcribe uses scheduled length; meetings with no organiser appear as `(unknown)`; Part A has no data before `mcp_tracking_started`).
+  - **Admin gate:** `_usage_admin_error()`.
+  - **Bullhorn errors:** a Part B failure returns `bullhorn_error` with the message; nothing is partially reported.
+- **P9 (range limit).** Part B can page many rows over long ranges, so the range is capped at 366 days. Longer ranges give `invalid_argument`.
+- **P10 (test isolation).** The conftest autouse fixture also sets `BULLHORN_AMPLIFY_DB` to `tmp_path`.
+
+### Tasks
+
+#### T48.1 `amplify_log.py` storage and events
+**Files:** `src/bullhorn_mcp/amplify_log.py` (new), `tests/conftest.py` (P10).
+**Tests** (`tests/test_amplify_log.py`, new, LF): `test_record_call_ok_and_failed`, `test_record_fields_count`, `test_record_match_job`, `test_never_raises_on_sqlite_error`, `test_db_path_from_env`, `test_not_opened_at_import`, `test_separate_file_from_usage_log`, `test_concurrent_writes`.
+
+#### T48.2 Event hooks
+**Files:** `src/bullhorn_mcp/server.py`: middleware `call` events (P2), `update_job` / `update_record` (P3), `shortlist_candidate` / `shortlist_candidates` (P4).
+**Tests** (`tests/test_server_cr52.py`, new, LF): `test_call_event_ok`, `test_call_event_error_string`, `test_call_event_error_envelope`, `test_call_event_on_exception_reraised`, `test_usage_tools_not_recorded`, `test_update_record_records_sent_field_count_including_name`, `test_update_record_reassignment_error_records_nothing`, `test_update_job_records_fields`, `test_update_job_invalid_start_date_records_nothing`, `test_shortlist_created_records_match`, `test_shortlist_duplicate_records_nothing`, `test_shortlist_candidates_any_created_records_one`, `test_shortlist_candidates_all_duplicate_records_nothing`.
+
+#### T48.3 Part B readers
+**Files:** `src/bullhorn_mcp/amplify_log.py` or a new `amplify_estimate.py` (builder's choice; one module owns the arithmetic).
+**Tests** (respx): `test_transcribe_teams_by_location_any_language`, `test_transcribe_teams_by_description_link`, `test_transcribe_non_teams_excluded`, `test_transcribe_dedup_by_uuid`, `test_transcribe_blocks_parametrised` (4 min 0, 5 min 1, 30 min 1, 31 min 2, 60 min 2, 61 min 3), `test_transcribe_future_excluded_by_query`, `test_transcribe_null_owner_unknown`, `test_transcribe_paging` (asserts `orderBy=id`; a row repeated across pages counts once), `test_present_two_per_sendout`, `test_present_paging`, `test_user_join_maps_ids_to_email`, `test_user_join_missing_email`, `test_query_where_has_no_parentappointment_is_null` (pins the live finding).
+
+#### T48.4 `get_amplify_estimate` tool (tool 46) and arithmetic
+**Files:** `src/bullhorn_mcp/server.py`, `README.md` (tool table, 46 tools, `BULLHORN_AMPLIFY_DB` env row, short "Amplify estimate" paragraph naming the mapping), `.env.example`, `tests/test_server.py` (tool count 46).
+**Tests** (`tests/test_server_cr52.py`): `test_chat_two_per_distinct_user_day`, `test_chat_ignores_failed_calls`, `test_chat_excludes_none_user`, `test_match_distinct_job_day`, `test_enrich_fractional_and_rounded_output_only`, `test_group_by_user_merges_part_a_and_b`, `test_group_by_day_week_month`, `test_dublin_day_boundary`, `test_totals_row`, `test_notes_and_tracking_started`, `test_range_over_366_days_refused`, `test_bullhorn_error_no_partial`, `test_admin_gate_reused` (non-admin refused, stdio allowed).
+
+#### T48.5 End to end and live check
+- E2E (`tests/test_server_cr52.py`): an in-memory admin client runs `shortlist_candidates` (2 created, one job) and `update_record` (3 fields), with respx for Appointment/Sendout/CorporateUser. Then `get_amplify_estimate(group_by=["user"])` shows Chat 2, Match 1, Enrich 0.0006, plus the mocked Transcribe and Present (the US-58 acceptance).
+- Live (read-only, dev machine, stdio): `get_amplify_estimate` for the last 30 days, grouped by user. Transcribe is about 135 meetings' worth of blocks, Present 360, and Chat, Match and Enrich are 0 on a fresh DB. Check two or three users' figures against Bullhorn by hand.
+- After deploy (owner): a shortlist to test job 51437 in claude.ai (with the owner's approval, on the live test records only), then the admin sees Chat and Match for today.
+
+### Verification
+
+- [ ] Full suite green; Sprint 47 tests unchanged.
+- [ ] `amplify_log` never imports `usage_log`, and vice versa (`grep`).
+- [ ] NFR-8 delta recorded (target under +900 characters).
+- [ ] README and `.env.example` updated; tool count 46 everywhere.
+- [ ] Local commit `feat: CR52 Amplify-equivalent activity estimate (Sprint 48)`; no push. Tag v0.0.63 after the review cycle passes.
+
+### Expected test count after Sprint 48
+
+Previous: Sprint 47's measured count. Planned: about 8 (T48.1) + 13 (T48.2) + 18 (T48.3, parametrised) + 12 (T48.4) + 1 (T48.5), about 52. **To be measured, not predicted.**
