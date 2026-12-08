@@ -5,6 +5,7 @@ import httpx
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlparse, parse_qs
 
+from . import usage_log
 from .config import BullhornConfig
 
 
@@ -82,7 +83,13 @@ class BullhornAuth:
             # May need to follow regional redirects (307 to auth-apac, auth-emea, etc.)
             max_redirects = 5
             for _ in range(max_redirects):
-                response = client.get(url)
+                # Endpoint is a literal: the URL and redirect location carry credentials.
+                try:
+                    response = client.get(url)
+                except httpx.HTTPError:
+                    usage_log.record("auth", "GET", "oauth/authorize", "error")
+                    raise
+                usage_log.record("auth", "GET", "oauth/authorize", response.status_code)
 
                 if response.status_code not in (301, 302, 303, 307, 308):
                     break
@@ -130,7 +137,12 @@ class BullhornAuth:
         }
 
         with httpx.Client() as client:
-            response = client.post(url, data=params)
+            try:
+                response = client.post(url, data=params)
+            except httpx.HTTPError:
+                usage_log.record("auth", "POST", "oauth/token", "error")
+                raise
+            usage_log.record("auth", "POST", "oauth/token", response.status_code)
 
             if response.status_code != 200:
                 raise AuthenticationError(
@@ -160,7 +172,12 @@ class BullhornAuth:
         }
 
         with httpx.Client() as client:
-            response = client.post(url, data=params)
+            try:
+                response = client.post(url, data=params)
+            except httpx.HTTPError:
+                usage_log.record("auth", "POST", "oauth/token", "error")
+                raise
+            usage_log.record("auth", "POST", "oauth/token", response.status_code)
 
             if response.status_code != 200:
                 raise AuthenticationError(
@@ -186,7 +203,12 @@ class BullhornAuth:
         }
 
         with httpx.Client() as client:
-            response = client.get(url, params=params)
+            try:
+                response = client.get(url, params=params)
+            except httpx.HTTPError:
+                usage_log.record("auth", "GET", "login", "error")
+                raise
+            usage_log.record("auth", "GET", "login", response.status_code)
 
             if response.status_code != 200:
                 raise AuthenticationError(

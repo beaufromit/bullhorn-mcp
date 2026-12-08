@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
-from . import match_log
+from . import call_context, match_log
 from .duplicates import (
     CandidateProfile,
     MatchContext,
@@ -284,7 +284,7 @@ def retrieve_pool(client, profile: CandidateProfile, config: dict) -> tuple[list
     results: list[tuple[str, str, dict | None]] = []
     if tasks:
         with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool_exec:
-            futures = [(kind, key, pool_exec.submit(fn)) for kind, key, fn in tasks]
+            futures = [(kind, key, call_context.submit_with_context(pool_exec, fn)) for kind, key, fn in tasks]
             for kind, key, fut in futures:
                 try:
                     results.append((kind, key, fut.result()))

@@ -4,6 +4,7 @@ import threading
 import httpx
 from typing import Any
 
+from . import usage_log
 from .auth import BullhornAuth
 
 
@@ -182,13 +183,23 @@ class BullhornClient:
         headers = {"BhRestToken": session.bh_rest_token}
 
         with httpx.Client() as client:
-            response = client.request(method, url, params=params, json=json, headers=headers)
+            try:
+                response = client.request(method, url, params=params, json=json, headers=headers)
+            except httpx.HTTPError:
+                usage_log.record("rest", method, endpoint, "error")
+                raise
+            usage_log.record("rest", method, endpoint, response.status_code)
 
             if response.status_code == 401:
                 # Session expired, force refresh and retry
                 session = self._refresh_after_401(headers["BhRestToken"])
                 headers = {"BhRestToken": session.bh_rest_token}
-                response = client.request(method, url, params=params, json=json, headers=headers)
+                try:
+                    response = client.request(method, url, params=params, json=json, headers=headers)
+                except httpx.HTTPError:
+                    usage_log.record("rest_retry", method, endpoint, "error")
+                    raise
+                usage_log.record("rest_retry", method, endpoint, response.status_code)
 
             if response.status_code not in (200, 201):
                 raise BullhornAPIError(
@@ -231,12 +242,22 @@ class BullhornClient:
         headers = {"BhRestToken": session.bh_rest_token}
 
         with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
-            response = client.request(method, url, files=files, params=params, headers=headers)
+            try:
+                response = client.request(method, url, files=files, params=params, headers=headers)
+            except httpx.HTTPError:
+                usage_log.record("rest", method, endpoint, "error")
+                raise
+            usage_log.record("rest", method, endpoint, response.status_code)
 
             if response.status_code == 401:
                 session = self._refresh_after_401(headers["BhRestToken"])
                 headers = {"BhRestToken": session.bh_rest_token}
-                response = client.request(method, url, files=files, params=params, headers=headers)
+                try:
+                    response = client.request(method, url, files=files, params=params, headers=headers)
+                except httpx.HTTPError:
+                    usage_log.record("rest_retry", method, endpoint, "error")
+                    raise
+                usage_log.record("rest_retry", method, endpoint, response.status_code)
 
             if response.status_code not in (200, 201):
                 raise BullhornAPIError(

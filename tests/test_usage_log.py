@@ -1,0 +1,594 @@
+"""Tests for the Bullhorn API usage log (CR51): storage (T47.2) and request hooks (T47.3).
+
+The autouse `isolated_usage_db` fixture in conftest.py points BULLHORN_USAGE_DB at
+a per-test file, so these tests read back exactly what they recorded.
+"""
+
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from bullhorn_mcp import call_context, usage_log
+
+# Captured at import, before the autouse fixture redirects it for each test.
+_REAL_DEFAULT_DB_PATH = usage_log._default_db_path
+
+TOKEN = "bullhorn_mcp.call_context.get_access_token"
+
+
+def _rows():
+    """Every stored row as a dict, read through a separate connection."""
+    conn = sqlite3.connect(os.environ["BULLHORN_USAGE_DB"])
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM api_calls ORDER BY hour_utc, kind, endpoint, status")]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# T47.2 record and storage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "endpoint, family",
+    [
+        ("/entity/Candidate/123", "entity/Candidate/{id}"),
+        ("/entity/Candidate/123/primarySkills", "entity/Candidate/{id}/primarySkills"),
+        ("/search/Candidate", "search/Candidate"),
+        ("/query/CorporateUser", "query/CorporateUser"),
+        ("/entityFiles/Candidate/173063", "entityFiles/Candidate/{id}"),
+        ("/meta/JobOrder", "meta/JobOrder"),
+        ("/entity/JobOrder", "entity/JobOrder"),
+        # The query string is dropped: it can hold names, emails and tokens.
+        ("/search/Candidate?query=email:jane@example.com&BhRestToken=abc", "search/Candidate"),
+        # Comma-separated id lists are ids too.
+        ("/entity/Candidate/1,2,3", "entity/Candidate/{id}"),
+        # At most 4 segments are kept.
+        ("/entity/Tearsheet/55/candidates/101,102", "entity/Tearsheet/{id}/candidates"),
+        ("/file/Candidate/173063/328152", "file/Candidate/{id}/{id}"),
+        # A segment that only contains digits among letters is a name, not an id.
+        ("/entity/Candidate/123/customText1", "entity/Candidate/{id}/customText1"),
+        # Auth names pass through unchanged.
+        ("oauth/authorize", "oauth/authorize"),
+        ("oauth/token", "oauth/token"),
+        ("login", "login"),
+    ],
+)
+def test_endpoint_family_parametrised(endpoint, family):
+    assert usage_log.endpoint_family(endpoint) == family
+
+
+def test_record_upserts_count():
+    for _ in range(3):
+        usage_log.record("rest", "GET", "/entity/Candidate/1", 200)
+    usage_log.record("rest", "GET", "/entity/Candidate/2", 404)
+
+    rows = _rows()
+    assert [(r["endpoint"], r["status"], r["count"]) for r in rows] == [
+        ("entity/Candidate/{id}", "200", 3),
+        ("entity/Candidate/{id}", "404", 1),
+    ]
+    assert {r["method"] for r in rows} == {"GET"}
+    assert {r["kind"] for r in rows} == {"rest"}
+
+
+def test_record_buckets_by_utc_hour(monkeypatch):
+    times = iter(
+        [
+            datetime(2026, 12, 8, 14, 5, tzinfo=timezone.utc),
+            datetime(2026, 12, 8, 14, 59, 59, tzinfo=timezone.utc),
+            datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc),
+        ]
+    )
+    monkeypatch.setattr(usage_log, "_now_utc", lambda: next(times))
+    for _ in range(3):
+        usage_log.record("rest", "GET", "/search/JobOrder", 200)
+
+    assert [(r["hour_utc"], r["count"]) for r in _rows()] == [
+        ("2026-12-08T14:00Z", 2),
+        ("2026-12-08T15:00Z", 1),
+    ]
+
+
+def test_record_carries_user_and_tool_from_context():
+    usage_log.record("rest", "GET", "/search/JobOrder", 200)
+
+    reset = call_context.current_tool.set("list_jobs")
+    try:
+        with patch(TOKEN, return_value=SimpleNamespace(claims={"sub": "s1", "email": "Admin@Example.com"})):
+            usage_log.record("rest", "GET", "/search/JobOrder", 200)
+    finally:
+        call_context.current_tool.reset(reset)
+
+    assert sorted((r["user"], r["tool"], r["count"]) for r in _rows()) == [
+        ("(none)", "(none)", 1),
+        ("admin@example.com", "list_jobs", 1),
+    ]
+
+
+def test_record_never_raises_on_sqlite_error(monkeypatch, caplog):
+    def broken():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(usage_log, "_connection", broken)
+    with caplog.at_level(logging.WARNING, logger="bullhorn_mcp.usage_log"):
+        assert usage_log.record("rest", "GET", "/search/JobOrder", 200) is None
+
+    warnings = [r for r in caplog.records if r.name == "bullhorn_mcp.usage_log"]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert "disk I/O error" in warnings[0].getMessage()
+
+
+def test_record_never_raises_when_db_path_unusable(monkeypatch, tmp_path, caplog):
+    """A path that cannot be a database (a directory in the way) is swallowed, then recovers."""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(blocker / "api-usage.sqlite3"))
+    with caplog.at_level(logging.WARNING, logger="bullhorn_mcp.usage_log"):
+        usage_log.record("rest", "GET", "/search/JobOrder", 200)
+    assert any(r.name == "bullhorn_mcp.usage_log" for r in caplog.records)
+
+    # Once the path is good again the next record lands: a failure is not sticky.
+    good = tmp_path / "good.sqlite3"
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(good))
+    usage_log.record("rest", "GET", "/search/JobOrder", 200)
+    assert [r["count"] for r in _rows()] == [1]
+
+
+def test_db_path_from_env(monkeypatch, tmp_path):
+    target = tmp_path / "elsewhere" / "usage.sqlite3"
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(target))
+    assert usage_log.db_path() == target
+
+    usage_log.record("auth", "GET", "login", 200)
+    assert target.exists()
+    assert [(r["kind"], r["endpoint"]) for r in _rows()] == [("auth", "login")]
+
+
+def test_db_path_default_beside_match_log(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(usage_log, "_default_db_path", _REAL_DEFAULT_DB_PATH)
+    expected = tmp_path / ".local" / "state" / "bullhorn-mcp" / "api-usage.sqlite3"
+
+    monkeypatch.delenv("BULLHORN_USAGE_DB")
+    assert usage_log.db_path() == expected
+    # An empty value means unset, not "a database called ''".
+    monkeypatch.setenv("BULLHORN_USAGE_DB", "  ")
+    assert usage_log.db_path() == expected
+
+
+def test_db_not_opened_at_import(tmp_path):
+    """Import-time safety: importing the modules that record must not create the database."""
+    db = tmp_path / "state" / "api-usage.sqlite3"
+    env = {**os.environ, "BULLHORN_USAGE_DB": str(db), "MCP_TRANSPORT": "stdio"}
+    code = (
+        "import bullhorn_mcp.usage_log, bullhorn_mcp.client, bullhorn_mcp.auth, bullhorn_mcp.server;"
+        "print(bullhorn_mcp.usage_log._conn)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "None"
+    assert not db.exists()
+    assert not db.parent.exists()
+
+
+def test_parent_dir_created(monkeypatch, tmp_path):
+    target = tmp_path / "a" / "b" / "c" / "api-usage.sqlite3"
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(target))
+    assert not target.parent.exists()
+
+    usage_log.record("rest", "GET", "/meta/JobOrder", 200)
+    assert target.is_file()
+
+
+def test_concurrent_records_all_counted():
+    """The connection is opened in this thread and written from 8 others; every count lands."""
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(50):
+                usage_log.record("rest", "GET", "/search/Candidate", 200)
+        except Exception as exc:  # record must never raise
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+
+    assert errors == []
+    rows = _rows()
+    assert len(rows) == 1
+    assert rows[0]["count"] == 1 + 8 * 50
+
+
+def test_wal_mode_and_second_connection_can_write():
+    """WAL plus busy_timeout: another process on the same file is safe."""
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    other = sqlite3.connect(os.environ["BULLHORN_USAGE_DB"])
+    try:
+        assert other.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        other.execute(usage_log._UPSERT, ("2026-12-08T14:00Z", "(none)", "(none)", "rest", "GET", "search/Candidate", "200"))
+        other.commit()
+    finally:
+        other.close()
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    assert sum(r["count"] for r in _rows()) == 3
+
+
+# ---------------------------------------------------------------------------
+# T47.3 hooks in client.py, auth.py and duplicate_retrieval.py
+# ---------------------------------------------------------------------------
+
+import httpx  # noqa: E402
+import respx  # noqa: E402
+from unittest.mock import Mock, PropertyMock  # noqa: E402
+
+from bullhorn_mcp import duplicate_retrieval as dr  # noqa: E402
+from bullhorn_mcp.auth import AuthenticationError, BullhornAuth  # noqa: E402
+from bullhorn_mcp.client import BullhornAPIError, BullhornClient  # noqa: E402
+from bullhorn_mcp.duplicates import CandidateProfile, default_match_config  # noqa: E402
+
+
+def _counts():
+    """Stored rows folded to {(kind, method, endpoint, status): count}, ignoring hour, user and tool."""
+    out = {}
+    for r in _rows():
+        key = (r["kind"], r["method"], r["endpoint"], r["status"])
+        out[key] = out.get(key, 0) + r["count"]
+    return out
+
+
+@pytest.fixture
+def rest_client(mock_session):
+    """A real BullhornClient over a mocked auth that always serves mock_session."""
+    auth = Mock(spec=BullhornAuth)
+    type(auth).session = PropertyMock(return_value=mock_session)
+    return BullhornClient(auth)
+
+
+ENTITY_URL = "/entity/JobOrder/51437"
+ENTITY_FAMILY = "entity/JobOrder/{id}"
+
+
+@respx.mock
+def test_request_records_rest(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(return_value=httpx.Response(200, json={"data": {"id": 51437}}))
+
+    assert rest_client._request("GET", ENTITY_URL) == {"data": {"id": 51437}}
+
+    assert _counts() == {("rest", "GET", ENTITY_FAMILY, "200"): 1}
+
+
+@respx.mock
+def test_non_2xx_recorded_with_its_status(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(return_value=httpx.Response(500, text="boom"))
+
+    with pytest.raises(BullhornAPIError):
+        rest_client._request("GET", ENTITY_URL)
+
+    assert _counts() == {("rest", "GET", ENTITY_FAMILY, "500"): 1}
+
+
+@respx.mock
+def test_401_then_200_records_rest_401_and_retry_200(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(
+        side_effect=[httpx.Response(401, json={}), httpx.Response(200, json={"data": {"id": 51437}})]
+    )
+
+    assert rest_client._request("GET", ENTITY_URL) == {"data": {"id": 51437}}
+
+    rest_client.auth._refresh_session.assert_called_once()
+    assert _counts() == {
+        ("rest", "GET", ENTITY_FAMILY, "401"): 1,
+        ("rest_retry", "GET", ENTITY_FAMILY, "200"): 1,
+    }
+
+
+@respx.mock
+def test_401_recorded_even_when_refresh_fails(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(return_value=httpx.Response(401, json={}))
+    rest_client.auth._refresh_session.side_effect = AuthenticationError("refresh down")
+
+    with pytest.raises(AuthenticationError):
+        rest_client._request("GET", ENTITY_URL)
+
+    assert _counts() == {("rest", "GET", ENTITY_FAMILY, "401"): 1}
+
+
+@respx.mock
+def test_network_error_records_error_and_reraises(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(side_effect=httpx.ConnectError("no route"))
+
+    with pytest.raises(httpx.ConnectError):
+        rest_client._request("GET", ENTITY_URL)
+
+    assert _counts() == {("rest", "GET", ENTITY_FAMILY, "error"): 1}
+
+
+@respx.mock
+def test_retry_network_error_records_rest_retry_error(rest_client, mock_session):
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(
+        side_effect=[httpx.Response(401, json={}), httpx.ReadTimeout("slow")]
+    )
+
+    with pytest.raises(httpx.ReadTimeout):
+        rest_client._request("GET", ENTITY_URL)
+
+    assert _counts() == {
+        ("rest", "GET", ENTITY_FAMILY, "401"): 1,
+        ("rest_retry", "GET", ENTITY_FAMILY, "error"): 1,
+    }
+
+
+MULTIPART_URL = "/file/Candidate/173063/raw"
+MULTIPART_FAMILY = "file/Candidate/{id}/raw"
+MULTIPART_FILES = {"file": ("cv.txt", b"hello", "text/plain")}
+
+
+@respx.mock
+def test_multipart_records_rest(rest_client, mock_session):
+    respx.put(f"{mock_session.rest_url}{MULTIPART_URL}").mock(return_value=httpx.Response(200, json={"fileId": 1}))
+
+    assert rest_client._request_multipart("PUT", MULTIPART_URL, MULTIPART_FILES) == {"fileId": 1}
+
+    assert _counts() == {("rest", "PUT", MULTIPART_FAMILY, "200"): 1}
+
+
+@respx.mock
+def test_multipart_401_then_200_records_rest_and_retry(rest_client, mock_session):
+    respx.put(f"{mock_session.rest_url}{MULTIPART_URL}").mock(
+        side_effect=[httpx.Response(401, json={}), httpx.Response(200, json={"fileId": 1})]
+    )
+
+    assert rest_client._request_multipart("PUT", MULTIPART_URL, MULTIPART_FILES) == {"fileId": 1}
+
+    assert _counts() == {
+        ("rest", "PUT", MULTIPART_FAMILY, "401"): 1,
+        ("rest_retry", "PUT", MULTIPART_FAMILY, "200"): 1,
+    }
+
+
+@respx.mock
+def test_multipart_network_error_records_error(rest_client, mock_session):
+    respx.put(f"{mock_session.rest_url}{MULTIPART_URL}").mock(side_effect=httpx.ConnectError("no route"))
+
+    with pytest.raises(httpx.ConnectError):
+        rest_client._request_multipart("PUT", MULTIPART_URL, MULTIPART_FILES)
+
+    assert _counts() == {("rest", "PUT", MULTIPART_FAMILY, "error"): 1}
+
+
+@respx.mock
+def test_multipart_retry_network_error_records_rest_retry_error(rest_client, mock_session):
+    respx.put(f"{mock_session.rest_url}{MULTIPART_URL}").mock(
+        side_effect=[httpx.Response(401, json={}), httpx.ReadTimeout("slow")]
+    )
+
+    with pytest.raises(httpx.ReadTimeout):
+        rest_client._request_multipart("PUT", MULTIPART_URL, MULTIPART_FILES)
+
+    assert _counts() == {
+        ("rest", "PUT", MULTIPART_FAMILY, "401"): 1,
+        ("rest_retry", "PUT", MULTIPART_FAMILY, "error"): 1,
+    }
+
+
+# --- auth ---
+
+AUTH_CODE = "AUTHCODE-Zq81"
+ACCESS_TOKEN = "ACCESSTOKEN-Zq82"
+REFRESH_TOKEN = "REFRESHTOKEN-Zq83"
+REST_TOKEN = "RESTTOKEN-Zq84"
+APAC = "https://auth-apac.bullhornstaffing.com"
+
+
+def _mock_token_and_login(config, token_status=200):
+    respx.post(f"{config.auth_url}/oauth/token").mock(
+        return_value=httpx.Response(
+            token_status,
+            json={"access_token": ACCESS_TOKEN, "refresh_token": REFRESH_TOKEN, "expires_in": 600},
+        )
+    )
+    respx.get(f"{config.login_url}/rest-services/login").mock(
+        return_value=httpx.Response(
+            200, json={"BhRestToken": REST_TOKEN, "restUrl": "https://rest99.bullhornstaffing.com/rest-services/abc/"}
+        )
+    )
+
+
+@respx.mock
+def test_auth_full_flow_records_each_request(sample_config):
+    respx.get(f"{sample_config.auth_url}/oauth/authorize").mock(
+        return_value=httpx.Response(302, headers={"location": f"https://callback.example.com?code={AUTH_CODE}"})
+    )
+    _mock_token_and_login(sample_config)
+
+    assert BullhornAuth(sample_config).session.bh_rest_token == REST_TOKEN
+
+    assert _counts() == {
+        ("auth", "GET", "oauth/authorize", "302"): 1,
+        ("auth", "POST", "oauth/token", "200"): 1,
+        ("auth", "GET", "login", "200"): 1,
+    }
+
+
+def _mock_regional_flow(config):
+    respx.get(f"{config.auth_url}/oauth/authorize").mock(
+        return_value=httpx.Response(307, headers={"location": f"{APAC}/oauth/authorize?client_id=x&username=u&password=p"})
+    )
+    # The code redirect points back at the regional host, so the token exchange goes there too.
+    respx.get(f"{APAC}/oauth/authorize").mock(
+        return_value=httpx.Response(302, headers={"location": f"{APAC}/callback?code={AUTH_CODE}"})
+    )
+    respx.post(f"{APAC}/oauth/token").mock(
+        return_value=httpx.Response(
+            200, json={"access_token": ACCESS_TOKEN, "refresh_token": REFRESH_TOKEN, "expires_in": 600}
+        )
+    )
+    respx.get(f"{config.login_url}/rest-services/login").mock(
+        return_value=httpx.Response(
+            200, json={"BhRestToken": REST_TOKEN, "restUrl": "https://rest99.bullhornstaffing.com/rest-services/abc/"}
+        )
+    )
+
+
+@respx.mock
+def test_auth_regional_redirect_counts_each_hop(sample_config):
+    _mock_regional_flow(sample_config)
+
+    BullhornAuth(sample_config).session
+
+    assert _counts() == {
+        ("auth", "GET", "oauth/authorize", "307"): 1,
+        ("auth", "GET", "oauth/authorize", "302"): 1,
+        ("auth", "POST", "oauth/token", "200"): 1,
+        ("auth", "GET", "login", "200"): 1,
+    }
+
+
+@respx.mock
+def test_refresh_records_token_and_login(sample_config):
+    _mock_token_and_login(sample_config)
+    auth = BullhornAuth(sample_config)
+    auth._refresh_token = "old-refresh"
+    auth._token_expires_at = 10**12
+
+    auth._refresh_session()
+
+    assert _counts() == {
+        ("auth", "POST", "oauth/token", "200"): 1,
+        ("auth", "GET", "login", "200"): 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "site, method, endpoint",
+    [
+        ("authorize", "GET", "oauth/authorize"),
+        ("exchange", "POST", "oauth/token"),
+        ("refresh", "POST", "oauth/token"),
+        ("login", "GET", "login"),
+    ],
+)
+@respx.mock
+def test_auth_network_error_records_error(sample_config, site, method, endpoint):
+    respx.get(f"{sample_config.auth_url}/oauth/authorize").mock(side_effect=httpx.ConnectError("down"))
+    respx.post(f"{sample_config.auth_url}/oauth/token").mock(side_effect=httpx.ConnectError("down"))
+    respx.get(f"{sample_config.login_url}/rest-services/login").mock(side_effect=httpx.ConnectError("down"))
+    auth = BullhornAuth(sample_config)
+    auth._access_token = ACCESS_TOKEN
+    auth._refresh_token = REFRESH_TOKEN
+    call = {
+        "authorize": auth._get_auth_code,
+        "exchange": lambda: auth._exchange_auth_code(AUTH_CODE),
+        "refresh": auth._refresh_access_token,
+        "login": auth._rest_login,
+    }[site]
+
+    with pytest.raises(httpx.ConnectError):
+        call()
+
+    assert _counts() == {("auth", method, endpoint, "error"): 1}
+
+
+@respx.mock
+def test_auth_records_no_query_string_or_credentials(sample_config):
+    _mock_regional_flow(sample_config)
+
+    BullhornAuth(sample_config).session
+
+    rows = _rows()
+    assert {r["endpoint"] for r in rows} == {"oauth/authorize", "oauth/token", "login"}
+    secrets = [
+        sample_config.username,
+        sample_config.password,
+        sample_config.client_secret,
+        AUTH_CODE,
+        ACCESS_TOKEN,
+        REFRESH_TOKEN,
+        REST_TOKEN,
+        "?",
+    ]
+    for row in rows:
+        for column, value in row.items():
+            for secret in secrets:
+                assert secret not in str(value), f"{secret!r} found in column {column}"
+
+    usage_log.close()
+    db = Path(os.environ["BULLHORN_USAGE_DB"])
+    raw = b"".join(p.read_bytes() for p in (db, Path(f"{db}-wal")) if p.exists())
+    assert b"api_calls" in raw
+    assert sample_config.password.encode() not in raw
+    assert sample_config.username.encode() not in raw
+    assert sample_config.client_secret.encode() not in raw
+
+
+@respx.mock
+def test_recording_failure_does_not_break_request(rest_client, mock_session, sample_config, monkeypatch):
+    def broken():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(usage_log, "_connection", broken)
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(return_value=httpx.Response(200, json={"data": {"id": 51437}}))
+    respx.get(f"{sample_config.auth_url}/oauth/authorize").mock(
+        return_value=httpx.Response(302, headers={"location": f"https://callback.example.com?code={AUTH_CODE}"})
+    )
+    _mock_token_and_login(sample_config)
+
+    assert rest_client._request("GET", ENTITY_URL) == {"data": {"id": 51437}}
+    assert BullhornAuth(sample_config).session.bh_rest_token == REST_TOKEN
+
+
+@respx.mock
+def test_duplicate_retrieval_searches_attributed_to_tool(mock_session):
+    base = mock_session.rest_url
+    searches = []
+
+    def search(request: httpx.Request):
+        query = request.url.params["query"]
+        searches.append(query)
+        if query.startswith("(id:[1 TO *])"):
+            return httpx.Response(200, json={"data": [{"id": 1}], "total": 5000})
+        return httpx.Response(200, json={"data": [], "total": 0})
+
+    respx.get(f"{base}/meta/Candidate").mock(
+        return_value=httpx.Response(200, json={"entity": "Candidate", "fields": [{"name": "isDeleted"}]})
+    )
+    respx.get(url__regex=rf"{base}/search/Candidate.*").mock(side_effect=search)
+    auth = Mock(spec=BullhornAuth)
+    type(auth).session = PropertyMock(return_value=mock_session)
+    client = BullhornClient(auth)
+    dr._reset_n_cache()
+    profile = CandidateProfile(first_name="Aoife", last_name="Zephyr", emails=["aoife.z@example.test"])
+
+    reset = call_context.current_tool.set("find_duplicate_candidates")
+    try:
+        with patch(TOKEN, return_value=SimpleNamespace(claims={"sub": "s1", "email": "Admin@Example.com"})):
+            dr.retrieve_pool(client, profile, default_match_config())
+    finally:
+        call_context.current_tool.reset(reset)
+        dr._reset_n_cache()
+
+    # Precondition: several searches ran, so several pool tasks ran in worker threads.
+    assert len(searches) > 1
+    rows = _rows()
+    assert sum(r["count"] for r in rows if r["endpoint"] == "search/Candidate") == len(searches)
+    assert {r["kind"] for r in rows} == {"rest"}
+    assert {r["tool"] for r in rows} == {"find_duplicate_candidates"}
+    assert {r["user"] for r in rows} == {"admin@example.com"}

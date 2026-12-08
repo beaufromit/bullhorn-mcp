@@ -6,6 +6,23 @@ from bullhorn_mcp.auth import BullhornAuth, BullhornSession
 from bullhorn_mcp.client import BullhornClient
 
 
+@pytest.fixture(autouse=True)
+def isolated_usage_db(tmp_path, monkeypatch):
+    """Point the API usage log (CR51) at a per-test file.
+
+    Every Bullhorn request records a row, so without this any test that sends
+    one (over respx) would write to the real database in the home directory.
+    The default path is redirected too, in case a test clears the env var.
+    """
+    from bullhorn_mcp import usage_log
+
+    usage_log.close()
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(tmp_path / "api-usage.sqlite3"))
+    monkeypatch.setattr(usage_log, "_default_db_path", lambda: tmp_path / "default-api-usage.sqlite3")
+    yield
+    usage_log.close()
+
+
 @pytest.fixture
 def sample_config():
     """Create a sample configuration for testing."""

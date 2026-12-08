@@ -189,7 +189,7 @@ For per-sprint technical detail, see the individual sprint sections below.
 | Sprint 44 | **COMPLETE** (reviewed, 3 cycles; tagged v0.0.59 at 1,546 tests, 2026-11-20) | CR45: one upload ticket system for any file (tools renamed to `request_file_upload`, `get_file_upload`, `show_upload_box`; `candidate_id` hint becomes `entity` / `entity_id`), new `attach_file` tool for six entities with the `type` label checked against the tenant's file type settings, CV tools refuse non-CV files; plus Sprint 43 carried fixes F1 to F10. FR-24, NFR-9 Amendment, US-53, US-54. 1,526 tests passing, 43 tools. Target v0.0.59. |
 | Sprint 45 | **COMPLETE** (2026-11-24, reviewed 3 cycles, 1,628 tests, tagged v0.0.60, deployed 2026-11-25) | CR49: `create_job` defaults the job start date to today (Irish date) and both job tools store a start date as midnight America/New_York, accepting `YYYY-MM-DD` or epoch ms; `tzdata` added. FR-13 Amendment, US-55. Target v0.0.60. |
 | Sprint 46 | **COMPLETE** (2026-11-25, reviewed 3 cycles, 1,705 tests, tagged v0.0.61, pushed, deployed 2026-12-08, T46.9 passed) | CR50: upload box always offered (F1), file descriptions capped at 500 on every response plus new `get_file_text` tool (F2, tool 44), next_steps follow the hint (F3), `attach_cv` reports type (F4), `attach_file` echoes description (F5), wording (F6), box URI rename (F7). FR-24, FR-15 Amendment, US-56. Target v0.0.61. |
-| Sprint 47 | **PLANNED** (2026-12-08) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
+| Sprint 47 | **BUILT** (2026-12-08, 1,821 tests, local commit, not pushed, review pending) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
 | Sprint 48 | **PLANNED** (2026-12-08) | CR52: Amplify-equivalent activity estimate. Own SQLite activity log (tool calls, update-tool field counts, MCP shortlists) plus Teams meetings and Sendouts read live from Bullhorn; admin-only `get_amplify_estimate` (tool 46). v0.0.63. |
 
 ### Sprint 15 post-tag regression note
@@ -4797,7 +4797,7 @@ After the owner deploys v0.0.61 and reconnects the connector in Cowork and on th
 
 Previous: Sprint 45's measured count. Planned: about 12 (T46.1) + 12 (T46.2) + 6 (T46.3) + 6 (T46.4) + 4 (T46.5) + 3 (T46.6) + 3 (T46.7) + 1 (T46.8), about 47, plus edited existing tests. **To be measured, not predicted.** Previous: 1,628 (Sprint 45). Added 73 in `tests/test_server_cr50.py` (T46.1/T46.2: 40, T46.3/T46.4/T46.6 hint/T46.7: 22, T46.5/T46.6 wording: 10, T46.8 E2E: 1); about 15 existing tests edited (pins for `written["file"]` type, `attach_file` description, the box URI, the fallback text, the tool count). **Actual: 1,701 passing, 0 failing.** Review cycle 1 fixes removed 1 test and added 5: **1,705 passing, 0 failing.** Tag v0.0.61 after the review cycle.
 
-## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - PLANNED 2026-12-08
+## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - BUILT 2026-12-08 (local commit, not pushed, review pending)
 
 **Change request:** CR51.md (APPROVED 2026-12-08; owner approved all assumptions; no backup or export in scope)
 **PRD requirement:** FR-25; NFR-8 (one new tool)
@@ -4884,19 +4884,44 @@ Cite symbols, not line numbers (Sprint 46 learning).
 #### T47.6 End to end and live check
 - E2E (`tests/test_server_cr51.py`): an in-memory client calls `get_job` (respx), then `get_api_usage(group_by=["tool","endpoint"])` as an admin shows `get_job` with `entity/JobOrder/{id}` and count 1.
 - Live (owner present, read-only, dev machine with a temp `BULLHORN_USAGE_DB`): run the server over stdio, call `list_jobs` and `get_job` (51437), then `get_api_usage(group_by=["tool","endpoint","kind"])`. Counts must match the calls made, auth included on a cold start.
+  - **PASSED 2026-12-08** (read-only, temp database, `MCP_TRANSPORT=stdio`). Driven in process with `fastmcp.Client(server.mcp)` and real credentials, not a stdio subprocess, so the middleware and tools ran exactly as served. An independent count of httpx request log lines to Bullhorn hosts gave 6; the report's `total` was 6. Rows: `list_jobs` had `oauth/authorize` 302, `oauth/token` 200, `login` 200 (cold start auth, attributed to the first tool that needed it), `meta/JobOrder` 200 and `search/JobOrder` 200; `get_job` had `entity/JobOrder/{id}` 200. User was `(none)` (no token on stdio). `get_api_usage` itself sent no request (count still 6 after it).
 - After deploy (owner): set `BULLHORN_USAGE_ADMINS` on the box and restart. Run one tool in claude.ai, then ask for today's usage by user and tool: the admin's address and that tool appear. A non-admin colleague (if available) gets `not_authorized`.
 
 ### Verification
 
-- [ ] Full suite green (`.venv/bin/pytest -q`); prior E2E suites still pass.
-- [ ] The real `~/.local/state/bullhorn-mcp/api-usage.sqlite3` is not created or changed by the test run (P10 holds).
-- [ ] NFR-8 delta recorded (P11).
-- [ ] README and `.env.example` updated; tool count 45 everywhere.
-- [ ] Local commit `feat: CR51 Bullhorn API call usage log (Sprint 47)`; no push. Tag v0.0.62 after the review cycle passes.
+- [x] Full suite green (`.venv/bin/pytest -q`: 1821 passed, 2026-12-08); prior E2E suites still pass.
+- [x] The real `~/.local/state/bullhorn-mcp/api-usage.sqlite3` is not created or changed by the test run (P10 holds). Checked 2026-12-08: the file did not exist before the suite and does not exist after it, nor after the live check.
+- [x] NFR-8 delta recorded (P11): `get_api_usage` adds 511 characters (description 227, argument descriptions 284), against a target of under 900. Offline `mcp.list_tools()` total of descriptions plus argument descriptions went from 33,525 (44 tools) to 34,036 (45 tools).
+- [x] README and `.env.example` updated; tool count 45 everywhere.
+- [x] Local commit `feat: CR51 Bullhorn API call usage log (Sprint 47)`; no push. Tag v0.0.62 after the review cycle passes.
+
+### Build notes (2026-12-08)
+
+Built as planned: `call_context.py`, `usage_log.py` and the conftest fixture first, then two parallel Sonnet subagents split by file (hooks in `client.py`, `auth.py`, `duplicate_retrieval.py`; middleware, tool, docs and server tests), then integration and the live check.
+
+Choices made during the build, for the reviewer:
+- **Auth requests that raise are counted too.** P4 named the `except httpx.HTTPError` only for `client.py`. CR51 says any request that raises before a response is counted with status `error`, so the four `auth.py` sites record `error` and re-raise as well.
+- **The 401 is recorded before the refresh.** `_refresh_after_401` can raise; recording first keeps the 401 in the log.
+- **Auth endpoints are string literals** (`oauth/authorize`, `oauth/token`, `login`). In `_get_auth_code` the URL becomes the redirect `location`, which carries the username and password, so the endpoint is never derived from it. `test_auth_records_no_query_string_or_credentials` also reads the raw database and WAL bytes.
+- **`hour_utc` format is `YYYY-MM-DDTHH:00Z`.** It sorts as text, so range filters and `MIN()` work; `tracking_started` returns it as stored (UTC).
+- **`report` selects a UTC window padded by a day each side**, converts each hour to the chosen zone and keeps those whose local date is in range. `total` is computed before the 1,000 row cap. The `truncated` key appears only when rows were cut.
+- **Hour labels are `YYYY-MM-DD HH:MM` of the local bucket start.** That is `HH:00` in every whole-hour zone (Dublin included) and stays correct in half-hour zones. On the autumn clock change two UTC hours share one local label and are added together.
+- **A failed write drops the cached connection**, so the next request reopens it; a fault is not sticky.
+- **The test fixture also redirects the default path**, not only the env var, in case a test clears the environment.
+- **`get_api_usage` checks the admin gate before validating arguments**, so a refused caller learns nothing else. A database read failure returns a `usage_log_unavailable` envelope (a new error name). An empty `group_by` list means the default. Dates outside 2000 to 2100 are `invalid_argument`: years at the edge of the calendar overflowed the date arithmetic and came back as `usage_log_unavailable` (found before the commit, fixed, 4 cases added).
+- **The localhost HTTP test starts uvicorn with `ws="none"`**, so the suite stays free of the `websockets` deprecation warnings uvicorn otherwise prints.
+- **The admin gate bypass is the exact value `stdio`** of `_transport_mode` (the variable `_build_auth` uses). `(none)` is refused before the list is read.
+- **Tool attribution of cold-start auth:** the auth requests are attributed to whichever tool first needed a session (seen in the live check). Requests at startup (enrichment) record tool `(none)`.
+
+Noticed, not changed:
+- `report` reads under the same lock `record` uses, so a report over a very long range briefly holds up counting (requests wait, none are lost).
+- `tracking_started` is a UTC hour while the rows are in the chosen timezone.
+- Any process that imports the client now records, so read-only live scripts on a dev machine create and fill a usage database in that machine's home directory unless `BULLHORN_USAGE_DB` is set. That is the dev machine's own count, not the box's (CR51 non-goal).
+- The main server test file still cannot be named in a shell command on the dev machine (privacy plugin, m12); its two-line change (tool count 45, `get_api_usage` registered) was made with the Edit tool and ran in the full suite.
 
 ### Expected test count after Sprint 47
 
-Previous: 1,705 (Sprint 46). Planned: about 7 (T47.1) + 9 (T47.2) + 10 (T47.3) + 6 (T47.4) + 16 (T47.5, parametrised cases count separately) + 1 (T47.6), about 47. **To be measured, not predicted.**
+Previous: 1,705 (Sprint 46). Planned: about 7 (T47.1) + 9 (T47.2) + 10 (T47.3) + 6 (T47.4) + 16 (T47.5, parametrised cases count separately) + 1 (T47.6), about 47. **Actual (measured 2026-12-08): 1,821 passing, 0 failing, 116 added.** By file: `tests/test_call_context.py` 9, `tests/test_usage_log.py` 46 (25 storage, 21 hooks), `tests/test_server_cr51.py` 61. Parametrised cases account for most of the gap to the estimate.
 
 ## Sprint 48: CR52 Amplify-equivalent activity estimate and `get_amplify_estimate` - PLANNED 2026-12-08
 

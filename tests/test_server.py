@@ -3024,6 +3024,7 @@ class TestMCPServerSetup:
         assert "request_file_upload" in tools
         assert "get_file_upload" in tools
         assert "show_upload_box" in tools
+        assert "get_api_usage" in tools
 
     def test_tool_list_has_renamed_upload_tools(self):
         """CR45 D1: the three upload tools carry file-generic names."""
@@ -3031,7 +3032,7 @@ class TestMCPServerSetup:
         tools = {t.name for t in asyncio.run(server.mcp.list_tools())}
 
         assert {"request_file_upload", "get_file_upload", "show_upload_box", "attach_file"} <= tools
-        assert len(tools) == 44  # CR50 added get_file_text
+        assert len(tools) == 45  # CR50 added get_file_text, CR51 added get_api_usage
 
     def test_old_upload_tool_names_absent(self):
         """No tool, instruction, description, parameter text or next_steps still says the old names."""

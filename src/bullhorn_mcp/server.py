@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 import os
 import re
@@ -21,6 +21,7 @@ from fastmcp.tools import ToolResult
 from fastmcp.apps.config import UI_EXTENSION_ID, AppConfig, ResourceCSP
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from fastmcp.server.dependencies import get_context
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 
 from .config import BullhornConfig
 from .auth import BullhornAuth, AuthenticationError
@@ -33,7 +34,7 @@ from .fuzzy import score_company_match, categorize_score, score_contact_match
 from .bulk import BulkImporter
 from .identity import resolve_caller, resolve_caller_sub, IdentityResolutionError
 from .descriptions import enrich_tool_descriptions
-from . import match_log
+from . import call_context, match_log, usage_log
 from .duplicate_retrieval import match_candidates
 from .duplicates import CandidateProfile, profile_from_fields, profile_from_parse, public_match_result
 from .perplexity import search_people, PerplexityError
@@ -302,6 +303,25 @@ mcp = FastMCP(
         "never pass file contents in a tool argument."
     ),
 )
+
+
+class _CallContextMiddleware(Middleware):
+    """Name the running tool for the usage logs (CR51).
+
+    Sync tools run in a worker thread that copies the context of the task that
+    called them, so the name set here is visible to every Bullhorn request the
+    tool makes. The user is not stored: it is read lazily from the access token.
+    """
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        reset = call_context.current_tool.set(context.message.name)
+        try:
+            return await call_next(context)
+        finally:
+            call_context.current_tool.reset(reset)
+
+
+mcp.add_middleware(_CallContextMiddleware())
 
 # Global instances (initialized on first use)
 _client: BullhornClient | None = None
@@ -5217,6 +5237,90 @@ def get_file_text(
     if length == 0:
         result["note"] = "Bullhorn holds no text for this file (for example an image or an email)."
     return format_response(result)
+
+
+def _usage_admin_error() -> str | None:
+    """Return None when the caller may read the API usage log, else a not_authorized envelope (CR51).
+
+    stdio is the operator's own machine, so it is allowed. Over HTTP the caller's
+    email must be listed in BULLHORN_USAGE_ADMINS (comma-separated, read per call).
+    A missing token is never an admin, whatever the list holds.
+    """
+    if _transport_mode == "stdio":
+        return None
+    user = call_context.current_user()
+    if user != call_context.NONE:
+        admins = {a.strip().lower() for a in os.environ.get("BULLHORN_USAGE_ADMINS", "").split(",")}
+        admins.discard("")
+        if user in admins:
+            return None
+    return format_response({
+        "error": "not_authorized",
+        "message": "This tool is limited to usage admins. Ask the server owner to add your email to BULLHORN_USAGE_ADMINS.",
+    })
+
+
+@mcp.tool()
+def get_api_usage(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    group_by: list[str] | None = None,
+    timezone: str = "Europe/Dublin",
+) -> str:
+    """Admin only. Count the HTTP requests this server sent to Bullhorn (not their cost), totalled over a date range and grouped by the keys you choose. The result's tracking_started is when counting began; there is no data before it.
+
+    Args:
+        start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
+        end_date: Last day, YYYY-MM-DD, inclusive. Default: today.
+        group_by: Keys to group by, any of hour, day, week, month, user, tool, kind, endpoint, status. Default: ["day"].
+        timezone: IANA zone name that sets the day boundaries. Default: Europe/Dublin.
+    """
+    refused = _usage_admin_error()
+    if refused:
+        return refused
+
+    def invalid(message: str) -> str:
+        return format_response({"error": "invalid_argument", "message": message})
+
+    try:
+        zone = ZoneInfo(timezone)
+    except Exception:
+        return invalid(f"timezone {timezone!r} is not a valid IANA zone name, for example Europe/Dublin.")
+
+    parsed: dict[str, date] = {}
+    for name, value in (("start_date", start_date), ("end_date", end_date)):
+        if value is None:
+            continue
+        try:
+            if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                raise ValueError
+            parsed[name] = date.fromisoformat(value)
+        except ValueError:
+            return invalid(f"{name} {value!r} must be a real date in the form YYYY-MM-DD.")
+        # Years at the edge of the calendar overflow the date arithmetic in the report.
+        if not 2000 <= parsed[name].year <= 2100:
+            return invalid(f"{name} {value!r} must be between 2000-01-01 and 2100-12-31.")
+    end = parsed.get("end_date") or _now_utc().astimezone(zone).date()
+    start = parsed.get("start_date") or end - timedelta(days=6)
+    if start > end:
+        return invalid(f"start_date {start.isoformat()} is after end_date {end.isoformat()}.")
+
+    keys = ["day"] if not group_by else group_by
+    if not isinstance(keys, list):
+        return invalid(f"group_by must be a list of keys, got {keys!r}.")
+    bad = [k for k in keys if k not in usage_log.GROUP_KEYS]
+    if bad:
+        return invalid(f"Unknown group_by key(s): {', '.join(repr(k) for k in bad)}. Valid keys: {', '.join(usage_log.GROUP_KEYS)}.")
+
+    try:
+        report = usage_log.report(start, end, keys, timezone)
+    except Exception as exc:
+        _logger.warning("get_api_usage: report failed: %s", exc)
+        return format_response({
+            "error": "usage_log_unavailable",
+            "message": "The API usage log could not be read. Check the server log.",
+        })
+    return format_response(report)
 
 
 # CR41: POST /upload/{token}. The token is the only authorisation (the route sits

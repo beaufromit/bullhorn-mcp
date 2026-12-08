@@ -37,7 +37,7 @@ Typical use cases:
 
 ## MCP Tools
 
-44 tools, grouped by family below. Each tool's full parameter and field reference is in its live MCP description (enriched from Bullhorn `/meta` at startup), which is the authoritative interface.
+45 tools, grouped by family below. Each tool's full parameter and field reference is in its live MCP description (enriched from Bullhorn `/meta` at startup), which is the authoritative interface.
 
 ### Read tools
 
@@ -56,6 +56,7 @@ Typical use cases:
 - `search_emails`
 - `get_entity_fields`
 - `get_file_text` (pages the full text of a file whose read preview says `description_truncated`; reads cap each file `description` at 500 characters)
+- `get_api_usage` (admin only: counts the HTTP requests this server sent to Bullhorn, grouped by hour, day, week, month, user, tool, kind, endpoint or status; makes no Bullhorn call)
 
 ### Note tools
 
@@ -377,6 +378,8 @@ If the authenticated user cannot be mapped to a Bullhorn `CorporateUser`, create
 | `ENTRA_CLIENT_SECRET`    | HTTP only | Entra app registration client secret                                      |
 | `PERPLEXITY_API_KEY`     | No        | Perplexity API key, needed only by `people_search_perplexity`             |
 | `BULLHORN_MATCH_LOG_DIR` | No        | Directory for the candidate match log, default `~/.local/state/bullhorn-mcp/match-log` |
+| `BULLHORN_USAGE_ADMINS`  | No        | Comma-separated emails allowed to call `get_api_usage` over HTTP. Unset means nobody. Not needed for stdio |
+| `BULLHORN_USAGE_DB`      | No        | Path of the API usage database, default `~/.local/state/bullhorn-mcp/api-usage.sqlite3` |
 
 ## Client Configuration
 
@@ -610,6 +613,8 @@ Soft-deleted records that match are flagged in `deleted_matches` but never score
 
 **Match log.** Each check and outcome is appended to a daily file, `match-YYYY-MM-DD.jsonl`, in `BULLHORN_MATCH_LOG_DIR` (default `~/.local/state/bullhorn-mcp/match-log`). Files older than 30 days are deleted. Identifiers and names are SHA-256 hashed, and no CV contents are written. A logging failure never breaks a tool call.
 
+**API usage log.** Bullhorn may charge for API access, so the server counts every HTTP request it sends to Bullhorn: REST calls, the resend after a 401, and auth and login calls. Counts are kept per hour, user email, tool, endpoint family and status, in a SQLite file (`BULLHORN_USAGE_DB`). They are kept indefinitely and there is no backup. Only this server process is counted. Dev scripts and other integrations on the same API user are not. User emails are stored in clear. No record IDs, query strings or credentials are stored. A logging failure never breaks a tool call. The `get_api_usage` tool reads the log. This log is separate from the match log.
+
 **Calibration.** `scripts/calibrate_match.py` is read-only. It prints aggregate counts only (population size, how many records hold a generic mailbox, common surname and employer totals) and no records. The totals feed the `u` values in `match_config.json`.
 
 This is intended to reduce accidental duplicate CRM records during AI-assisted and bulk-import workflows.
@@ -640,6 +645,7 @@ Run a single test:
 src/bullhorn_mcp/
   auth.py       Bullhorn OAuth flow and REST login
   bulk.py       Bulk import orchestration
+  call_context.py  Current tool and user for the usage logs
   client.py     Bullhorn REST API wrapper
   config.py     Environment-based configuration
   duplicate_retrieval.py  Candidate pool lookup for the duplicate check
@@ -650,6 +656,7 @@ src/bullhorn_mcp/
   metadata.py   Field metadata and label resolution
   perplexity.py Perplexity people-search client (external, isolated from Bullhorn)
   server.py     MCP server entry point and tool definitions
+  usage_log.py  Bullhorn API call usage log (hourly counters in SQLite)
 
 tests/
   test_auth.py
