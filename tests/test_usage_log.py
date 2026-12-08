@@ -7,32 +7,51 @@ a per-test file, so these tests read back exactly what they recorded.
 import logging
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
+import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, PropertyMock, patch
 
+import httpx
 import pytest
+import respx
 
 from bullhorn_mcp import call_context, usage_log
+from bullhorn_mcp import duplicate_retrieval as dr
+from bullhorn_mcp.auth import AuthenticationError, BullhornAuth
+from bullhorn_mcp.client import BullhornAPIError, BullhornClient
+from bullhorn_mcp.duplicates import CandidateProfile, default_match_config
 
 # Captured at import, before the autouse fixture redirects it for each test.
 _REAL_DEFAULT_DB_PATH = usage_log._default_db_path
 
+# Shared with tests/test_call_context.py and tests/test_server_cr51.py, which import them.
 TOKEN = "bullhorn_mcp.call_context.get_access_token"
 
 
 def _rows():
-    """Every stored row as a dict, read through a separate connection."""
-    conn = sqlite3.connect(os.environ["BULLHORN_USAGE_DB"])
-    conn.row_factory = sqlite3.Row
-    try:
-        return [dict(r) for r in conn.execute("SELECT * FROM api_calls ORDER BY hour_utc, kind, endpoint, status")]
-    finally:
-        conn.close()
+    """Every stored row as a dict, read through a separate connection that is closed again."""
+    with closing(sqlite3.connect(str(usage_log.db_path()))) as conn:
+        conn.row_factory = sqlite3.Row
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM api_calls ORDER BY hour_utc, user, tool, kind, method, endpoint, status"
+            )
+        ]
+
+
+def _hold_write_lock():
+    """A second connection holding the database's write lock, as another process would."""
+    other = sqlite3.connect(str(usage_log.db_path()), isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    return other
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +78,16 @@ def _rows():
         ("/file/Candidate/173063/328152", "file/Candidate/{id}/{id}"),
         # A segment that only contains digits among letters is a name, not an id.
         ("/entity/Candidate/123/customText1", "entity/Candidate/{id}/customText1"),
+        # Caller text in a path (the entity is a tool argument) is never stored.
+        ("/search/Candidate/jane.doe@example.com/Secret Co", "search/Candidate/{other}/{other}"),
+        ("/query/Zzz Not An Entity 12345", "query/{other}"),
+        ("/meta/O'Brien", "meta/{other}"),
+        ("/search/1abc", "search/{other}"),
+        ("/search/" + "A" * 41, "search/{other}"),
+        ("/search/" + "A" * 40, "search/" + "A" * 40),
+        # The longest real Bullhorn name used here still passes.
+        ("/query/ClientCorporationFileAttachment", "query/ClientCorporationFileAttachment"),
+        ("/resume/parseToCandidateViaJson", "resume/parseToCandidateViaJson"),
         # Auth names pass through unchanged.
         ("oauth/authorize", "oauth/authorize"),
         ("oauth/token", "oauth/token"),
@@ -131,6 +160,235 @@ def test_record_never_raises_on_sqlite_error(monkeypatch, caplog):
     assert "disk I/O error" in warnings[0].getMessage()
 
 
+def test_persistent_fault_warns_once_and_keeps_the_counts(monkeypatch, caplog):
+    """A fault that lasts logs one WARNING, not one per request, and no count is lost."""
+    real_connection = usage_log._connection
+
+    def broken():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(usage_log, "_RETRY_AFTER_S", 0)
+    monkeypatch.setattr(usage_log, "_connection", broken)
+    with caplog.at_level(logging.WARNING, logger="bullhorn_mcp.usage_log"):
+        for _ in range(5):
+            usage_log.record("rest", "GET", "/search/JobOrder", 200)
+        assert len([r for r in caplog.records if r.name == "bullhorn_mcp.usage_log"]) == 1
+
+        monkeypatch.setattr(usage_log, "_connection", real_connection)
+        usage_log.record("rest", "GET", "/search/JobOrder", 200)
+
+    assert [r["count"] for r in _rows()] == [6]
+    messages = [r.getMessage() for r in caplog.records if r.name == "bullhorn_mcp.usage_log"]
+    assert len(messages) == 2 and "writable again" in messages[1]
+
+
+def test_failed_write_is_not_retried_on_every_request(monkeypatch):
+    """After a failure, requests skip the database until the retry time."""
+    attempts = []
+
+    def broken():
+        attempts.append(1)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(usage_log, "_connection", broken)
+    for _ in range(20):
+        usage_log.record("rest", "GET", "/search/JobOrder", 200)
+
+    assert len(attempts) == 1
+    assert sum(usage_log._pending.values()) == 20
+
+
+def test_record_does_not_wait_on_a_locked_database_and_keeps_the_count(monkeypatch):
+    """Another connection holds the write lock: record returns at once, the count lands later."""
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    other = _hold_write_lock()
+    try:
+        started = time.monotonic()
+        for _ in range(10):
+            usage_log.record("rest", "GET", "/search/Candidate", 200)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"record waited {elapsed:.2f}s on a locked database"
+        assert sum(usage_log._pending.values()) == 10
+        # The connection is kept: a locked file is not a broken connection.
+        assert usage_log._conn is not None
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+
+    monkeypatch.setattr(usage_log, "_retry_at", 0.0)
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    assert [r["count"] for r in _rows()] == [12]
+    assert usage_log._pending == {}
+
+
+def test_locked_database_does_not_hold_up_other_threads():
+    """Threads recording while the file is locked all return quickly; none queues behind another."""
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    other = _hold_write_lock()
+    try:
+        started = time.monotonic()
+        threads = [
+            threading.Thread(target=usage_log.record, args=("rest", "GET", "/search/Candidate", 200))
+            for _ in range(8)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        elapsed = time.monotonic() - started
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+
+    assert elapsed < 1.0, f"8 records took {elapsed:.2f}s on a locked database"
+    assert sum(usage_log._pending.values()) == 8
+
+
+def test_report_writes_held_counts_first_and_says_when_it_cannot(monkeypatch):
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    today = usage_log._now_utc().date()
+    other = _hold_write_lock()
+    try:
+        usage_log.record("rest", "GET", "/search/Candidate", 200)
+        usage_log.record("rest", "GET", "/search/Candidate", 200)
+        locked = usage_log.report(today, today, ["kind"], "UTC")
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+
+    # Reading still works while the file is write-locked; the report owns up to the gap.
+    assert locked["total"] == 1
+    assert locked["not_yet_saved"] == 2
+
+    free = usage_log.report(today, today, ["kind"], "UTC")
+    assert free["total"] == 3
+    assert "not_yet_saved" not in free
+    assert "not_counted" not in free
+
+
+def test_held_counts_are_capped_and_the_report_says_how_many_were_dropped(monkeypatch):
+    def broken():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    real_connection = usage_log._connection
+    monkeypatch.setattr(usage_log, "_MAX_PENDING_ROWS", 2)
+    monkeypatch.setattr(usage_log, "_connection", broken)
+    for entity in ("A", "B", "C", "D", "A"):
+        usage_log.record("rest", "GET", f"/search/{entity}", 200)
+
+    assert sorted(k[5] for k in usage_log._pending) == ["search/A", "search/B"]
+    assert sum(usage_log._pending.values()) == 3
+
+    monkeypatch.setattr(usage_log, "_connection", real_connection)
+    today = usage_log._now_utc().date()
+    out = usage_log.report(today, today, ["endpoint"], "UTC")
+    assert out["total"] == 3
+    assert out["not_counted"] == 2
+    assert "not_yet_saved" not in out
+
+
+def test_held_counts_written_at_exit(monkeypatch):
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    other = _hold_write_lock()
+    try:
+        usage_log.record("rest", "GET", "/search/Candidate", 200)
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+    assert [r["count"] for r in _rows()] == [1]
+
+    usage_log._flush_at_exit()
+
+    assert [r["count"] for r in _rows()] == [2]
+
+
+def test_database_files_are_owner_only():
+    """The table holds staff emails: the file and its -wal and -shm are mode 0600."""
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    db = usage_log.db_path()
+
+    for path in (db, Path(f"{db}-wal"), Path(f"{db}-shm")):
+        assert path.exists(), path
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+
+
+def test_existing_database_file_is_tightened(monkeypatch, tmp_path):
+    target = tmp_path / "old.sqlite3"
+    target.touch(mode=0o644)
+    target.chmod(0o644)
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(target))
+
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [r["count"] for r in _rows()] == [1]
+
+
+# ---------------------------------------------------------------------------
+# Recording is off unless the server switches it on (owner, 2026-12-08)
+# ---------------------------------------------------------------------------
+
+
+def test_recording_is_off_by_default_and_creates_nothing(monkeypatch, tmp_path):
+    target = tmp_path / "state" / "api-usage.sqlite3"
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(target))
+    usage_log._reset()
+    assert usage_log._enabled is False
+
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    usage_log._flush_at_exit()
+
+    assert usage_log._pending == {}
+    assert usage_log._conn is None
+    assert not target.exists()
+    assert not target.parent.exists()
+
+
+def test_enable_opens_nothing(monkeypatch, tmp_path):
+    target = tmp_path / "state" / "api-usage.sqlite3"
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(target))
+    usage_log._reset()
+
+    usage_log.enable()
+
+    assert usage_log._enabled is True
+    assert usage_log._conn is None
+    assert not target.parent.exists()
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    assert [r["count"] for r in _rows()] == [1]
+
+
+def test_fresh_process_using_only_the_client_records_nothing(tmp_path):
+    """What a live script does: import auth and client, record a request. No file, no FastMCP."""
+    db = tmp_path / "state" / "api-usage.sqlite3"
+    env = {**os.environ, "BULLHORN_USAGE_DB": str(db), "MCP_TRANSPORT": "stdio"}
+    code = (
+        "import sys;"
+        "import bullhorn_mcp.auth, bullhorn_mcp.client, bullhorn_mcp.usage_log as u;"
+        "u.record('rest', 'GET', '/search/Candidate', 200);"
+        "print(u._enabled, 'fastmcp' in sys.modules)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "False False"
+    assert not db.parent.exists()
+
+
+def test_importing_the_server_does_not_switch_recording_on(tmp_path):
+    """scripts/measure_descriptions.py imports the server module; that alone must not record."""
+    db = tmp_path / "state" / "api-usage.sqlite3"
+    env = {**os.environ, "BULLHORN_USAGE_DB": str(db), "MCP_TRANSPORT": "stdio"}
+    code = (
+        "import bullhorn_mcp.server, bullhorn_mcp.usage_log as u;"
+        "u.record('rest', 'GET', '/search/Candidate', 200);"
+        "print(u._enabled)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "False"
+    assert not db.parent.exists()
+
+
 def test_record_never_raises_when_db_path_unusable(monkeypatch, tmp_path, caplog):
     """A path that cannot be a database (a directory in the way) is swallowed, then recovers."""
     blocker = tmp_path / "not-a-dir"
@@ -140,11 +398,13 @@ def test_record_never_raises_when_db_path_unusable(monkeypatch, tmp_path, caplog
         usage_log.record("rest", "GET", "/search/JobOrder", 200)
     assert any(r.name == "bullhorn_mcp.usage_log" for r in caplog.records)
 
-    # Once the path is good again the next record lands: a failure is not sticky.
+    # Once the path is good again the next record lands, with the one that was held:
+    # a failure is not sticky and loses nothing.
     good = tmp_path / "good.sqlite3"
     monkeypatch.setenv("BULLHORN_USAGE_DB", str(good))
+    monkeypatch.setattr(usage_log, "_retry_at", 0.0)
     usage_log.record("rest", "GET", "/search/JobOrder", 200)
-    assert [r["count"] for r in _rows()] == [1]
+    assert [r["count"] for r in _rows()] == [2]
 
 
 def test_db_path_from_env(monkeypatch, tmp_path):
@@ -218,12 +478,12 @@ def test_concurrent_records_all_counted():
 
 
 def test_wal_mode_and_second_connection_can_write():
-    """WAL plus busy_timeout: another process on the same file is safe."""
+    """WAL: another process that writes to the same file and commits is safe."""
     usage_log.record("rest", "GET", "/search/Candidate", 200)
     other = sqlite3.connect(os.environ["BULLHORN_USAGE_DB"])
     try:
         assert other.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        other.execute(usage_log._UPSERT, ("2026-12-08T14:00Z", "(none)", "(none)", "rest", "GET", "search/Candidate", "200"))
+        other.execute(usage_log._UPSERT, ("2026-12-08T14:00Z", "(none)", "(none)", "rest", "GET", "search/Candidate", "200", 1))
         other.commit()
     finally:
         other.close()
@@ -234,15 +494,6 @@ def test_wal_mode_and_second_connection_can_write():
 # ---------------------------------------------------------------------------
 # T47.3 hooks in client.py, auth.py and duplicate_retrieval.py
 # ---------------------------------------------------------------------------
-
-import httpx  # noqa: E402
-import respx  # noqa: E402
-from unittest.mock import Mock, PropertyMock  # noqa: E402
-
-from bullhorn_mcp import duplicate_retrieval as dr  # noqa: E402
-from bullhorn_mcp.auth import AuthenticationError, BullhornAuth  # noqa: E402
-from bullhorn_mcp.client import BullhornAPIError, BullhornClient  # noqa: E402
-from bullhorn_mcp.duplicates import CandidateProfile, default_match_config  # noqa: E402
 
 
 def _counts():
@@ -273,6 +524,19 @@ def test_request_records_rest(rest_client, mock_session):
     assert rest_client._request("GET", ENTITY_URL) == {"data": {"id": 51437}}
 
     assert _counts() == {("rest", "GET", ENTITY_FAMILY, "200"): 1}
+
+
+@respx.mock
+def test_client_request_with_recording_off_succeeds_and_writes_nothing(rest_client, mock_session, tmp_path, monkeypatch):
+    target = tmp_path / "off" / "api-usage.sqlite3"
+    monkeypatch.setenv("BULLHORN_USAGE_DB", str(target))
+    usage_log._reset()
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(return_value=httpx.Response(200, json={"data": {"id": 51437}}))
+
+    assert rest_client._request("GET", ENTITY_URL) == {"data": {"id": 51437}}
+
+    assert usage_log._pending == {}
+    assert not target.parent.exists()
 
 
 @respx.mock

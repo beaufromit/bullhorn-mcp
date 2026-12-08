@@ -13,14 +13,20 @@ def isolated_usage_db(tmp_path, monkeypatch):
     Every Bullhorn request records a row, so without this any test that sends
     one (over respx) would write to the real database in the home directory.
     The default path is redirected too, in case a test clears the env var.
+
+    Recording is off by default (only the server's `main()` switches it on), so
+    it is switched on here for every test and the module state (the flag, held
+    counts, the cached connection) is reset before and after. A test of the
+    default calls `usage_log._reset()` first.
     """
     from bullhorn_mcp import usage_log
 
-    usage_log.close()
+    usage_log._reset()
     monkeypatch.setenv("BULLHORN_USAGE_DB", str(tmp_path / "api-usage.sqlite3"))
     monkeypatch.setattr(usage_log, "_default_db_path", lambda: tmp_path / "default-api-usage.sqlite3")
+    usage_log.enable()
     yield
-    usage_log.close()
+    usage_log._reset()
 
 
 @pytest.fixture

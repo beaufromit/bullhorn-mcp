@@ -5264,10 +5264,10 @@ def _usage_admin_error() -> str | None:
 def get_api_usage(
     start_date: str | None = None,
     end_date: str | None = None,
-    group_by: list[str] | None = None,
+    group_by: list[str] | str | None = None,
     timezone: str = "Europe/Dublin",
 ) -> str:
-    """Admin only. Count the HTTP requests this server sent to Bullhorn (not their cost), totalled over a date range and grouped by the keys you choose. The result's tracking_started is when counting began; there is no data before it.
+    """Admin only. Count the HTTP requests this server sent to Bullhorn (not their cost), totalled over a date range and grouped by the keys you choose. The result's tracking_started is the hour counting began, in the chosen timezone; there is no data before it.
 
     Args:
         start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
@@ -5305,10 +5305,11 @@ def get_api_usage(
     if start > end:
         return invalid(f"start_date {start.isoformat()} is after end_date {end.isoformat()}.")
 
+    # A single string is taken as one key or a comma-separated list of keys.
+    if isinstance(group_by, str):
+        group_by = [k.strip() for k in group_by.split(",") if k.strip()]
     keys = ["day"] if not group_by else group_by
-    if not isinstance(keys, list):
-        return invalid(f"group_by must be a list of keys, got {keys!r}.")
-    bad = [k for k in keys if k not in usage_log.GROUP_KEYS]
+    bad = [k for k in keys if not isinstance(k, str) or k not in usage_log.GROUP_KEYS]
     if bad:
         return invalid(f"Unknown group_by key(s): {', '.join(repr(k) for k in bad)}. Valid keys: {', '.join(usage_log.GROUP_KEYS)}.")
 
@@ -5498,6 +5499,10 @@ def main():
     """
     global _metadata
     _configure_logging()
+    # CR51: count this process's Bullhorn requests from here on, the startup
+    # enrichment included. Not done at import, so a script that imports this
+    # module (scripts/measure_descriptions.py) records nothing.
+    usage_log.enable()
     try:
         _metadata = asyncio.run(enrich_tool_descriptions(mcp, get_client()))
     except Exception as exc:

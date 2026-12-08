@@ -8,7 +8,8 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -22,6 +23,8 @@ from bullhorn_mcp import call_context, server, usage_log
 from bullhorn_mcp.auth import BullhornAuth
 from bullhorn_mcp.client import BullhornClient
 
+from tests.test_usage_log import TOKEN, _rows
+
 REST = "https://rest99.bullhornstaffing.com/rest-services/abc123"
 ADMIN = "Admin@Example.com"
 
@@ -31,23 +34,61 @@ ADMIN = "Admin@Example.com"
 
 def _token(email=ADMIN):
     """A patched access token, patched at the use site (call_context)."""
-    return patch(
-        "bullhorn_mcp.call_context.get_access_token",
-        return_value=SimpleNamespace(claims={"sub": "s1", "email": email}),
-    )
+    return patch(TOKEN, return_value=SimpleNamespace(claims={"sub": "s1", "email": email}))
 
 
 def _no_token():
-    return patch("bullhorn_mcp.call_context.get_access_token", return_value=None)
+    return patch(TOKEN, return_value=None)
 
 
-def _rows():
-    """Every stored row, as (hour_utc, user, tool, kind, method, endpoint, status, count)."""
-    with sqlite3.connect(str(usage_log.db_path())) as conn:
-        return conn.execute(
-            "SELECT hour_utc, user, tool, kind, method, endpoint, status, count FROM api_calls "
-            "ORDER BY hour_utc, user, tool, kind, method, endpoint, status"
-        ).fetchall()
+def _facts(rows=None):
+    """Stored rows as (user, tool, kind, method, endpoint, status, count), without the hour."""
+    keys = ("user", "tool", "kind", "method", "endpoint", "status", "count")
+    return [tuple(r[k] for k in keys) for r in (_rows() if rows is None else rows)]
+
+
+@contextmanager
+def _served_over_http(app_server, tokens):
+    """Serve a FastMCP server on localhost with bearer-token auth; yields a call(token, tool, args).
+
+    The listening socket is bound to port 0 here and handed to uvicorn still open,
+    so no other process can take the port between choosing it and using it.
+    """
+    import uvicorn
+    from fastmcp.client.transports import StreamableHttpTransport
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+
+    verifier = StaticTokenVerifier(
+        tokens={t: {"client_id": "c", "scopes": [], "email": email, "sub": t} for t, email in tokens.items()}
+    )
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    with patch.object(app_server, "auth", verifier):
+        srv = uvicorn.Server(uvicorn.Config(app_server.http_app(), log_level="error", ws="none"))
+        thread = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 15
+            while not srv.started:
+                assert thread.is_alive() and time.time() < deadline, "HTTP server did not start"
+                time.sleep(0.05)
+
+            def call(token, tool, args=None):
+                async def run():
+                    transport = StreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", auth=token)
+                    async with fastmcp.Client(transport, timeout=20) as c:
+                        return await asyncio.wait_for(
+                            c.call_tool(tool, args or {}, raise_on_error=False), timeout=20
+                        )
+
+                return asyncio.run(run())
+
+            yield call
+        finally:
+            srv.should_exit = True
+            thread.join(timeout=10)
+            sock.close()
 
 
 def _seed(hour_utc, user="u@x.com", tool="get_job", kind="rest", method="GET",
@@ -64,8 +105,6 @@ def _seed(hour_utc, user="u@x.com", tool="get_job", kind="rest", method="GET",
 
 
 def _report(start, end, group_by, tz="UTC"):
-    from datetime import date
-
     return usage_log.report(date.fromisoformat(start), date.fromisoformat(end), group_by, tz)
 
 
@@ -159,18 +198,40 @@ class TestCallContextMiddleware:
         assert seen == {"tool": "get_job"}
         assert any(isinstance(m, server._CallContextMiddleware) for m in server.mcp.middleware)
 
-    def test_calls_outside_tools_record_none(self):
-        with _no_token():
-            usage_log.record("rest", "GET", "/entity/JobOrder/51437", 200)
+    @respx.mock
+    def test_calls_outside_tools_record_none(self, mock_session):
+        """A Bullhorn request made outside any tool call (startup enrichment reads /meta
+        this way) goes through the client hook with no tool set and no token."""
+        respx.get(f"{REST}/meta/JobOrder").mock(return_value=httpx.Response(200, json={"fields": []}))
+        auth = Mock(spec=BullhornAuth)
+        type(auth).session = PropertyMock(return_value=mock_session)
 
-        rows = _rows()
-        assert [r[1:] for r in rows] == [("(none)", "(none)", "rest", "GET", "entity/JobOrder/{id}", "200", 1)]
+        BullhornClient(auth).get_meta("JobOrder")
+
+        assert _facts() == [("(none)", "(none)", "rest", "GET", "meta/JobOrder", "200", 1)]
+
+    def test_main_switches_recording_on_before_the_first_request(self):
+        """main() enables recording before startup enrichment, so those requests are counted."""
+        seen = {}
+
+        async def fake_enrich(mcp, client):
+            seen["enabled_at_enrichment"] = usage_log._enabled
+            return None
+
+        usage_log._reset()
+        assert usage_log._enabled is False
+        with patch.object(server, "enrich_tool_descriptions", fake_enrich), \
+                patch.object(server, "get_client", return_value=Mock()), \
+                patch.object(server, "_configure_logging"), \
+                patch.object(server, "_transport_mode", "stdio"), \
+                patch.object(server.mcp, "run") as run:
+            server.main()
+
+        assert seen == {"enabled_at_enrichment": True}
+        run.assert_called_once_with()
+        assert usage_log._conn is None
 
     def test_user_recorded_from_bearer_token_over_http(self):
-        import uvicorn
-        from fastmcp.client.transports import StreamableHttpTransport
-        from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-
         pool = ThreadPoolExecutor(max_workers=1)
 
         def probe_tool() -> str:
@@ -180,40 +241,14 @@ class TestCallContextMiddleware:
             ).result(timeout=10)
             return "ok"
 
-        verifier = StaticTokenVerifier(
-            tokens={"tok": {"client_id": "c", "scopes": [], "email": ADMIN, "sub": "s1"}}
-        )
-        probe = _probe(probe_tool, auth=verifier)
-
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
-        srv = uvicorn.Server(uvicorn.Config(probe.http_app(), host="127.0.0.1", port=port, log_level="error", ws="none"))
-        thread = threading.Thread(target=srv.run, daemon=True)
-        thread.start()
         try:
-            deadline = time.time() + 15
-            while not srv.started:
-                assert thread.is_alive() and time.time() < deadline, "probe HTTP server did not start"
-                time.sleep(0.05)
-
-            async def run():
-                transport = StreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", auth="tok")
-                async with fastmcp.Client(transport, timeout=20) as c:
-                    return await asyncio.wait_for(c.call_tool("probe_tool", {}), timeout=20)
-
-            result = asyncio.run(run())
+            with _served_over_http(_probe(probe_tool), {"tok": ADMIN}) as call:
+                result = call("tok", "probe_tool")
         finally:
-            srv.should_exit = True
-            thread.join(timeout=10)
             pool.shutdown(wait=True)
 
         assert result.data == "ok"
-        rows = _rows()
-        assert [r[1:] for r in rows] == [
-            ("admin@example.com", "probe_tool", "rest", "GET", "entity/JobOrder/{id}", "200", 2)
-        ]
+        assert _facts() == [("admin@example.com", "probe_tool", "rest", "GET", "entity/JobOrder/{id}", "200", 2)]
 
 
 # ----- T47.5: usage_log.report ---------------------------------------------------------------
@@ -366,8 +401,28 @@ class TestReport:
 
         out = _report("2026-12-08", "2026-12-08", ["day"])
 
-        assert out["tracking_started"] == "2026-11-01T08:00Z"
+        assert out["tracking_started"] == "2026-11-01 08:00"
         assert out["total"] == 1
+
+    def test_report_tracking_started_is_in_the_report_zone_like_hour_labels(self):
+        # 23:00 UTC on 30 June is 00:00 on 1 July in Dublin (UTC+1).
+        _seed("2026-06-30T23:00Z", count=1)
+
+        out = _report("2026-07-01", "2026-07-01", ["hour"], tz="Europe/Dublin")
+
+        assert out["rows"] == [{"hour": "2026-07-01 00:00", "count": 1}]
+        assert out["tracking_started"] == "2026-07-01 00:00"
+
+    def test_report_many_rows_per_hour_all_counted(self):
+        """The time labels are worked out once per hour; every row of that hour still counts."""
+        for n in range(30):
+            _seed("2026-12-08T08:00Z", user=f"u{n}@x.com", count=2)
+            _seed("2026-12-09T08:00Z", user=f"u{n}@x.com", count=1)  # out of range
+
+        out = _report("2026-12-08", "2026-12-08", ["hour"])
+
+        assert out["rows"] == [{"hour": "2026-12-08 08:00", "count": 60}]
+        assert out["total"] == 60
 
     def test_report_tracking_started_none_when_empty(self):
         out = _report("2026-12-08", "2026-12-08", ["day"])
@@ -386,7 +441,7 @@ class TestReport:
             "start_date": "2026-12-08",
             "end_date": "2026-12-09",
             "timezone": "UTC",
-            "tracking_started": "2026-12-01T08:00Z",
+            "tracking_started": "2026-12-01 08:00",
         }
 
     def test_report_duplicate_group_keys_deduped(self):
@@ -460,6 +515,9 @@ class TestGetApiUsage:
             ({"start_date": "2026-12-09", "end_date": "2026-12-08"}, "2026-12-09"),
             ({"group_by": ["minute"]}, "minute"),
             ({"group_by": ["day", "bogus"]}, "bogus"),
+            ({"group_by": "minute"}, "minute"),
+            ({"group_by": "day, bogus"}, "bogus"),
+            ({"group_by": ["day", 7]}, "7"),
             ({"timezone": "Mars/Olympus"}, "Mars/Olympus"),
             ({"timezone": ""}, "''"),
         ],
@@ -556,6 +614,36 @@ class TestGetApiUsage:
 
         assert data["error"] == "not_authorized"
 
+    def test_group_by_string_is_one_key_or_a_comma_list(self, http_admin):
+        _seed("2026-12-08T08:00Z", tool="get_job", count=3)
+
+        one = _usage(start_date="2026-12-08", end_date="2026-12-08", group_by="tool")
+        two = _usage(start_date="2026-12-08", end_date="2026-12-08", group_by="tool, day")
+        blank = _usage(start_date="2026-12-08", end_date="2026-12-08", group_by=" ")
+
+        assert one["rows"] == [{"tool": "get_job", "count": 3}]
+        assert two["rows"] == [{"tool": "get_job", "day": "2026-12-08", "count": 3}]
+        assert blank["rows"] == [{"day": "2026-12-08", "count": 3}]
+
+    def test_group_by_string_over_mcp_gets_the_envelope_not_a_schema_error(self, monkeypatch):
+        """Through the MCP layer: a string group_by reaches the tool, so a refused caller
+        gets not_authorized and an admin gets invalid_argument (or the report)."""
+        monkeypatch.setenv("BULLHORN_USAGE_ADMINS", "admin@example.com")
+
+        def over_mcp(args):
+            async def run():
+                async with fastmcp.Client(server.mcp) as c:
+                    return await c.call_tool("get_api_usage", args)
+
+            return json.loads(asyncio.run(run()).content[0].text)
+
+        with patch.object(server, "_transport_mode", "http"):
+            with _token("other@example.com"):
+                assert over_mcp({"group_by": "bogus"})["error"] == "not_authorized"
+            with _token():
+                assert over_mcp({"group_by": "bogus"})["error"] == "invalid_argument"
+                assert "error" not in over_mcp({"group_by": "day"})
+
     def test_report_failure_returns_error_envelope(self, http_admin):
         with patch.object(usage_log, "report", side_effect=sqlite3.OperationalError("disk I/O error")):
             raw = server.get_api_usage()
@@ -579,6 +667,7 @@ class TestGetApiUsage:
         props = tool.parameters["properties"]
 
         assert list(props) == ["start_date", "end_date", "group_by", "timezone"]
+        assert {"array", "string"} <= {t.get("type") for t in props["group_by"]["anyOf"]}
         assert not tool.parameters.get("required")
         descriptions = [props[k].get("description", "") for k in props]
         assert all(d.strip() for d in descriptions)
@@ -623,3 +712,51 @@ class TestEndToEnd:
         assert report["rows"] == [{"tool": "get_job", "endpoint": "entity/JobOrder/{id}", "count": 1}]
         assert report["total"] == 1
         assert report["tracking_started"] is not None
+
+    def test_e2e_over_http_admin_reads_the_report_and_non_admin_is_refused(self, real_client, monkeypatch):
+        """The real server over real HTTP with real bearer tokens: the admin's tool call is
+        counted under their email and they can read it; a signed-in non-admin is refused."""
+        monkeypatch.setenv("BULLHORN_USAGE_ADMINS", "admin@example.com")
+        with patch.object(server, "_transport_mode", "http"), respx.mock(assert_all_called=True) as router:
+            router.route(host="127.0.0.1").pass_through()
+            route = router.get(f"{REST}/entity/JobOrder/51437").mock(
+                return_value=httpx.Response(200, json={"data": {"id": 51437, "title": "Controller"}})
+            )
+            with _served_over_http(server.mcp, {"admin-tok": ADMIN, "other-tok": "other@example.com"}) as call:
+                job = call("admin-tok", "get_job", {"job_id": 51437})
+                usage = call("admin-tok", "get_api_usage", {"group_by": ["user", "tool", "endpoint"]})
+                refused = call("other-tok", "get_api_usage", {"group_by": ["user"]})
+
+        assert route.call_count == 1
+        assert json.loads(job.content[0].text)["id"] == 51437
+        report = json.loads(usage.content[0].text)
+        assert report["rows"] == [
+            {"user": "admin@example.com", "tool": "get_job", "endpoint": "entity/JobOrder/{id}", "count": 1}
+        ]
+        assert json.loads(refused.content[0].text)["error"] == "not_authorized"
+
+    def test_e2e_caller_text_in_entity_is_not_stored(self, real_client):
+        """A tool's entity argument reaches the request path; free text in it never reaches the table."""
+        entity = "Candidate/jane.doe@example.com/Secret Co"
+
+        async def run():
+            async with fastmcp.Client(server.mcp) as c:
+                await c.call_tool("search_entities", {"entity": entity, "query": "id:1"}, raise_on_error=False)
+                await c.call_tool(
+                    "query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}, raise_on_error=False
+                )
+
+        with respx.mock(assert_all_called=False) as router:
+            router.route(host="rest99.bullhornstaffing.com").mock(
+                return_value=httpx.Response(400, json={"errorMessage": "Unknown entity"})
+            )
+            asyncio.run(run())
+            assert router.calls.call_count >= 2
+
+        endpoints = {r["endpoint"] for r in _rows()}
+        assert endpoints
+        for endpoint in endpoints:
+            assert "jane" not in endpoint and "Secret" not in endpoint and "Zzz" not in endpoint
+            assert all(seg in ("{id}", "{other}") or seg.isidentifier() for seg in endpoint.split("/")), endpoint
+        assert "search/Candidate/{other}/{other}" in endpoints
+        assert "query/{other}" in endpoints

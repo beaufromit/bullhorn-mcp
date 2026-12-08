@@ -6,17 +6,24 @@ case Bullhorn starts charging for API access.
 
 - One SQLite counter table, one row per (UTC hour, user, tool, kind, method,
   endpoint family, status), incremented by an UPSERT per request. Kept indefinitely.
-- `record` never raises and never blocks a tool for long: it sits on every
-  Bullhorn request, so a logging fault must not become a tool fault.
-- The database is opened lazily on the first record or report, never at import.
+- `record` never raises and never waits on a busy database: it sits on every
+  Bullhorn request, so a logging fault must not become a tool fault. A count
+  that cannot be written is held in memory and written with a later one.
+- Recording is off until the MCP server switches it on with `enable()` (owner,
+  2026-12-08). A script or snippet that only builds a `BullhornClient` counts
+  nothing and creates no file.
+- The database is opened lazily on the first record or report, never at import
+  and not by `enable()`.
 - Separate from every other log. It shares only `call_context` (who and what).
 """
 
+import atexit
 import logging
 import os
 import re
 import sqlite3
 import threading
+import time as _time
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -34,6 +41,11 @@ GROUP_KEYS = TIME_KEYS + DIMENSION_KEYS
 MAX_ROWS = 1000
 _MAX_SEGMENTS = 4
 _ID_SEGMENT = re.compile(r"\d+(,\d+)*")
+# A Bullhorn path word (entity, association, action): a letter, then letters,
+# digits or underscores. The longest real one is 31 characters. Anything else
+# in a path is caller text (an email, a phrase) and is stored as `{other}`.
+_NAME_SEGMENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
+_OTHER_SEGMENT = "{other}"
 # Sorts lexically in time order, so range filters and MIN() work on the text.
 _HOUR_FMT = "%Y-%m-%dT%H:00Z"
 
@@ -46,15 +58,54 @@ _SCHEMA = (
 )
 _UPSERT = (
     "INSERT INTO api_calls (hour_utc, user, tool, kind, method, endpoint, status, count) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, 1) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT (hour_utc, user, tool, kind, method, endpoint, status) "
-    "DO UPDATE SET count = count + 1"
+    "DO UPDATE SET count = count + excluded.count"
 )
+
+# How long a write may wait for another process's lock on the file. Kept tiny:
+# the write runs on the request path. A count that misses is not lost (below).
+_BUSY_MS = 50
+# After a failed write, requests skip the database for this long.
+_RETRY_AFTER_S = 1.0
+# Most distinct counter rows held in memory while the database is unavailable.
+_MAX_PENDING_ROWS = 10_000
 
 # One process serves every tool call from worker threads; the lock serialises
 # use of the single cached connection.
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
+
+# Counts not yet written, {row: count}. `record` only ever adds here and then
+# tries a write without waiting, so one slow or locked write never holds up
+# another thread's Bullhorn request.
+_pending_lock = threading.Lock()
+_pending: dict[tuple, int] = {}
+_lost = 0  # counts dropped because _pending was full (process lifetime)
+_retry_at = 0.0  # time.monotonic() before which requests skip the database
+_fault_logged = False  # one WARNING per fault, not one per request
+
+# Off by default: only the served MCP server counts its requests.
+_enabled = False
+
+
+def enable() -> None:
+    """Switch recording on for this process. Called by the server's `main()` before
+    its first Bullhorn request. Opens nothing: the database is still opened lazily."""
+    global _enabled
+    _enabled = True
+
+
+def _reset() -> None:
+    """Back to the state at import: recording off, nothing held, connection closed. For tests."""
+    global _enabled, _lost, _retry_at, _fault_logged
+    close()
+    with _pending_lock:
+        _pending.clear()
+        _lost = 0
+    _enabled = False
+    _retry_at = 0.0
+    _fault_logged = False
 
 
 def _default_db_path() -> Path:
@@ -73,15 +124,23 @@ def _connection() -> sqlite3.Connection:
     if _conn is None:
         path = db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Owner-only: the table holds staff email addresses. Set before WAL is
+        # turned on, because SQLite gives the -wal and -shm files the same mode.
+        os.close(os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600))
+        try:
+            os.chmod(str(path), 0o600)
+        except OSError:
+            pass  # not our file to change; opening it decides whether it is usable
         # check_same_thread=False: each tool call runs in a different worker
         # thread. Without it sqlite3 raises on cross-thread use, record() would
         # swallow that, and the log would silently undercount.
-        conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
+        conn = sqlite3.connect(str(path), timeout=_BUSY_MS / 1000, check_same_thread=False)
         try:
-            # WAL and busy_timeout keep a second process on the same file safe
-            # (e.g. a local stdio server sharing the home directory).
+            # WAL keeps a second process on the same file safe (e.g. a local
+            # stdio server sharing the home directory): readers never block,
+            # and a writer that finds the file locked gives up after _BUSY_MS.
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_MS}")
             with conn:
                 conn.execute(_SCHEMA)
         except Exception:
@@ -91,28 +150,108 @@ def _connection() -> sqlite3.Connection:
     return _conn
 
 
-def close() -> None:
-    """Close the cached connection; the next record or report reopens it."""
+def _close_connection() -> None:
+    """Drop the cached connection. Call under _lock."""
     global _conn
+    if _conn is not None:
+        try:
+            _conn.close()
+        except Exception:
+            pass
+        _conn = None
+
+
+def close() -> None:
+    """Close the cached connection; the next record or report reopens it.
+
+    Counts still held in memory are kept and written by the next record or report.
+    """
     with _lock:
-        if _conn is not None:
-            try:
-                _conn.close()
-            except Exception:
-                pass
-            _conn = None
+        _close_connection()
+
+
+def _is_busy(exc: Exception) -> bool:
+    """True when another connection holds the file: the cached connection is still good."""
+    text = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text)
+
+
+def _flush(wait: bool) -> None:
+    """Write the held counts to the database. Never raises.
+
+    `wait=False` is the request path: it returns at once if another thread is
+    writing (that thread or the next request writes our count) or if a write
+    failed within the last _RETRY_AFTER_S. `wait=True` (report, exit) queues
+    for the connection and always tries. A failed write puts the counts back.
+    """
+    global _retry_at, _fault_logged
+    if not wait and _time.monotonic() < _retry_at:
+        return
+    if not _lock.acquire(blocking=wait):
+        return
+    try:
+        with _pending_lock:
+            batch = dict(_pending)
+            _pending.clear()
+        if not batch:
+            return
+        try:
+            conn = _connection()
+            with conn:
+                conn.executemany(_UPSERT, [(*row, count) for row, count in batch.items()])
+        except Exception as exc:
+            with _pending_lock:
+                for row, count in batch.items():
+                    _pending[row] = _pending.get(row, 0) + count
+            _retry_at = _time.monotonic() + _RETRY_AFTER_S
+            if not _is_busy(exc):
+                _close_connection()
+            if not _fault_logged:
+                _fault_logged = True
+                # The message is SQLite's or the OS's own; it holds no request data.
+                _logger.warning(
+                    "API usage log: could not write to the database, holding counts in memory "
+                    "and retrying (logged once until it recovers): %s", exc,
+                )
+        else:
+            if _fault_logged:
+                _fault_logged = False
+                _logger.warning("API usage log: database is writable again, held counts written.")
+    except Exception:
+        pass
+    finally:
+        _lock.release()
+
+
+@atexit.register
+def _flush_at_exit() -> None:
+    """Write counts still held in memory when the process ends."""
+    _flush(wait=True)
 
 
 def endpoint_family(endpoint: str) -> str:
     """Reduce a request path to its family, e.g. `/entity/Candidate/123` to `entity/Candidate/{id}`.
 
-    The query string is dropped, ID segments (digits or comma-separated digits)
-    become `{id}`, and at most 4 segments are kept, so the table stays small and
-    no record IDs or query values are stored.
+    The query string is dropped and at most 4 segments are kept. ID segments
+    (digits or comma-separated digits) become `{id}`. A segment is kept as
+    written only if it has the shape of a Bullhorn name (a letter, then up to
+    39 letters, digits or underscores); any other segment becomes `{other}`.
+    So no record IDs, query values, addresses or phrases are stored.
+
+    The entity segment comes from a tool argument. A made-up name that has the
+    shape of a real one (`NotAnEntity`) is still stored as written and makes
+    its own row; only text that cannot be a name is replaced.
     """
     path = str(endpoint).split("?", 1)[0]
     segments = [s for s in path.split("/") if s]
-    family = ["{id}" if _ID_SEGMENT.fullmatch(s) else s for s in segments[:_MAX_SEGMENTS]]
+    family = []
+    for segment in segments[:_MAX_SEGMENTS]:
+        if _ID_SEGMENT.fullmatch(segment):
+            family.append("{id}")
+        elif _NAME_SEGMENT.fullmatch(segment):
+            family.append(segment)
+        else:
+            family.append(_OTHER_SEGMENT)
     return "/".join(family)
 
 
@@ -121,7 +260,13 @@ def _now_utc() -> datetime:
 
 
 def record(kind: str, method: str, endpoint: str, status: Any) -> None:
-    """Count one HTTP request sent to Bullhorn. Never raises.
+    """Count one HTTP request sent to Bullhorn. Never raises, never waits on the database.
+
+    Does nothing unless `enable()` has been called (the MCP server does that).
+
+    The count is added in memory and written straight away when the database is
+    free. If it is locked or failing, the count stays in memory and is written
+    with a later request, before a report, or when the process exits.
 
     Args:
         kind: `rest`, `rest_retry` (the resend after a 401) or `auth`.
@@ -131,6 +276,8 @@ def record(kind: str, method: str, endpoint: str, status: Any) -> None:
             auth URL: it carries credentials.
         status: HTTP status code, or `error` when no response arrived.
     """
+    if not _enabled:
+        return
     try:
         row = (
             _now_utc().strftime(_HOUR_FMT),
@@ -141,19 +288,27 @@ def record(kind: str, method: str, endpoint: str, status: Any) -> None:
             endpoint_family(endpoint),
             str(status),
         )
-        with _lock:
-            conn = _connection()
-            with conn:
-                conn.execute(_UPSERT, row)
-    except Exception as exc:
-        # The message is SQLite's or the OS's own; it holds no request data.
-        _logger.warning("API usage log: could not record a request: %s", exc)
-        close()
+        global _lost
+        with _pending_lock:
+            if row in _pending or len(_pending) < _MAX_PENDING_ROWS:
+                _pending[row] = _pending.get(row, 0) + 1
+            else:
+                _lost += 1
+    except Exception:
+        return
+    _flush(wait=False)
+
+
+_HOUR_LABEL_FMT = "%Y-%m-%d %H:%M"
+
+
+def _local(hour_utc: str, zone: ZoneInfo) -> datetime:
+    return datetime.strptime(hour_utc, _HOUR_FMT).replace(tzinfo=timezone.utc).astimezone(zone)
 
 
 def _time_labels(local: datetime) -> dict[str, str]:
     return {
-        "hour": local.strftime("%Y-%m-%d %H:%M"),
+        "hour": local.strftime(_HOUR_LABEL_FMT),
         "day": local.strftime("%Y-%m-%d"),
         # ISO year with ISO week: 29 Dec 2025 is 2026-W01, not 2025-W01.
         "week": local.strftime("%G-W%V"),
@@ -165,9 +320,14 @@ def report(start_date: date, end_date: date, group_by: list[str], tz: str) -> di
     """Total the recorded requests between two local dates (inclusive), grouped.
 
     Hours are stored in UTC and converted to `tz` here, so day, week and month
-    boundaries are exact in that zone, daylight saving included. Raises
-    ValueError for an unknown group key and sqlite3.Error if the database
-    cannot be read; the caller turns both into error responses.
+    boundaries are exact in that zone, daylight saving included.
+    `tracking_started` is the earliest recorded hour, in `tz` and in the same
+    form as an `hour` label. Counts held in memory are written first; if the
+    database would not take them, `not_yet_saved` gives how many requests the
+    totals are missing. `not_counted` gives how many were dropped since the
+    process started because too many were held. Both keys appear only when
+    non-zero. Raises ValueError for an unknown group key and sqlite3.Error if
+    the database cannot be read; the caller turns both into error responses.
     """
     keys = list(dict.fromkeys(group_by))
     unknown = [k for k in keys if k not in GROUP_KEYS]
@@ -185,19 +345,31 @@ def report(start_date: date, end_date: date, group_by: list[str], tz: str) -> di
         f"SELECT {columns}, SUM(count) FROM api_calls "
         f"WHERE hour_utc >= ? AND hour_utc < ? GROUP BY {columns}"
     )
+    _flush(wait=True)
     with _lock:
         conn = _connection()
         fetched = conn.execute(sql, (lower.strftime(_HOUR_FMT), upper.strftime(_HOUR_FMT))).fetchall()
         earliest = conn.execute("SELECT MIN(hour_utc) FROM api_calls").fetchone()[0]
 
+    with _pending_lock:
+        not_yet_saved = sum(_pending.values())
+        not_counted = _lost
+
+    # The time work is done once per distinct hour, not once per row: a year
+    # has 8,760 hours but can have hundreds of thousands of rows.
+    hour_labels: dict[str, dict[str, str] | None] = {}
     totals: dict[tuple, int] = {}
     total = 0
     for row in fetched:
         hour_utc, dim_values, count = row[0], row[1:-1], row[-1]
-        local = datetime.strptime(hour_utc, _HOUR_FMT).replace(tzinfo=timezone.utc).astimezone(zone)
-        if not (start_date <= local.date() <= end_date):
+        if hour_utc not in hour_labels:
+            local = _local(hour_utc, zone)
+            in_range = start_date <= local.date() <= end_date
+            hour_labels[hour_utc] = _time_labels(local) if in_range else None
+        labels = hour_labels[hour_utc]
+        if labels is None:
             continue
-        values = {**_time_labels(local), **dict(zip(dims, dim_values))}
+        values = {**labels, **dict(zip(dims, dim_values))}
         group = tuple(values[k] for k in keys)
         totals[group] = totals.get(group, 0) + count
         total += count
@@ -209,8 +381,12 @@ def report(start_date: date, end_date: date, group_by: list[str], tz: str) -> di
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
         "timezone": tz,
-        "tracking_started": earliest,
+        "tracking_started": _local(earliest, zone).strftime(_HOUR_LABEL_FMT) if earliest else None,
     }
     if len(rows) > MAX_ROWS:
         result["truncated"] = True
+    if not_yet_saved:
+        result["not_yet_saved"] = not_yet_saved
+    if not_counted:
+        result["not_counted"] = not_counted
     return result

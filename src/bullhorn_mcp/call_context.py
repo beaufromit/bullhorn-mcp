@@ -15,12 +15,22 @@ from concurrent.futures import Executor, Future
 from contextvars import ContextVar, copy_context
 from typing import Any, Callable
 
-from fastmcp.server.dependencies import get_access_token
-
 # Recorded when there is no tool (startup, upload HTTP endpoints) or no user (stdio).
 NONE = "(none)"
 
 current_tool: ContextVar[str] = ContextVar("bullhorn_mcp_current_tool", default=NONE)
+
+
+def get_access_token() -> Any:
+    """FastMCP's `get_access_token`, imported on use.
+
+    `client.py` and `auth.py` import this module through `usage_log`, so a
+    module-level import would make every script that builds a `BullhornClient`
+    load FastMCP.
+    """
+    from fastmcp.server.dependencies import get_access_token as _get_access_token
+
+    return _get_access_token()
 
 
 def current_user() -> str:

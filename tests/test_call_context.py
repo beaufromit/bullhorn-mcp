@@ -7,8 +7,7 @@ from unittest.mock import patch
 
 from bullhorn_mcp import call_context
 
-# call_context imports get_access_token at module level, so patch the use site.
-TOKEN = "bullhorn_mcp.call_context.get_access_token"
+from tests.test_usage_log import TOKEN  # call_context.get_access_token: patch the use site
 
 
 def _token(**claims):

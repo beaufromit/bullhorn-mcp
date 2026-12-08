@@ -4837,18 +4837,21 @@ Nothing in CR51 is implemented: no `usage_log`, `call_context`, `get_api_usage`,
   - in `_request` / `_request_multipart`, after each `client.request` (`rest`, then `rest_retry`), and in an `except httpx.HTTPError` that records `error` and re-raises;
   - in `auth.py`, after each request line, including every redirect hop in `_get_auth_code`.
   The auth endpoints are `oauth/authorize`, `oauth/token` (exchange and refresh) and `login`.
-- **P5 (endpoint family).** Strip the leading `/` and drop the query string. Replace each segment made only of digits or comma-separated digits with `{id}`. Keep at most 4 segments. Examples: `entity/Candidate/{id}`, `entity/Candidate/{id}/primarySkills`, `search/Candidate`, `query/CorporateUser`, `entityFiles/Candidate/{id}`, `meta/JobOrder`.
+  - **Server-only (owner, 2026-12-08, review O1):** `record` does nothing until `usage_log.enable()` has been called. The server's `main()` calls it before startup enrichment. It is not called at import (`scripts/measure_descriptions.py` imports the server module), and it opens nothing. A script that only builds `BullhornAuth` / `BullhornClient` records nothing and creates no file.
+- **P5 (endpoint family).** Strip the leading `/` and drop the query string. Replace each segment made only of digits or comma-separated digits with `{id}`. Keep at most 4 segments. A segment that is neither an ID nor the shape of a Bullhorn name (a letter, then up to 39 letters, digits or underscores) becomes `{other}` (review M1: the entity segment is a tool argument). Examples: `entity/Candidate/{id}`, `entity/Candidate/{id}/primarySkills`, `search/Candidate`, `query/CorporateUser`, `entityFiles/Candidate/{id}`, `meta/JobOrder`.
 - **P6 (storage).** SQLite counter table as in CR51.
   - Path: `BULLHORN_USAGE_DB`, default `~/.local/state/bullhorn-mcp/api-usage.sqlite3`. Opened lazily on the first record, never at import; the env var is read per open so tests can redirect it.
-  - Writes: WAL, `busy_timeout=5000`, an in-process lock, one UPSERT per request. The cached connection is opened with `check_same_thread=False`, because every tool call runs in a different AnyIO worker thread (the lock serialises use). Without it `sqlite3` raises on cross-thread use, `record` swallows the error, and the log would silently undercount.
+  - Writes (as changed by review M2 and m4): `record` adds the count to an in-memory dict and then tries to write without waiting. WAL, `busy_timeout=50` ms, an in-process lock around the connection. A write that fails puts its counts back; they go out with a later request (after a 1 second pause), before a report, or at exit. At most 10,000 distinct rows are held. The cached connection is opened with `check_same_thread=False`, because every tool call runs in a different AnyIO worker thread (the lock serialises use). Without it `sqlite3` raises on cross-thread use, `record` swallows the error, and the log would silently undercount.
   - Status is stored as text (`200`, `401`, `error`).
-  - Any exception is logged at WARNING on the `bullhorn_mcp.usage_log` logger and swallowed.
-- **P7 (report).** `usage_log.report(start_date, end_date, group_by, tz)` converts the local date range to UTC hour bounds and groups in Python with `zoneinfo` (tzdata is a dependency since CR49), so DST is exact. `week` is the ISO week labelled `YYYY-Www`, `month` is `YYYY-MM`, `day` is `YYYY-MM-DD`, `hour` is `YYYY-MM-DD HH:00` local. Rows are capped at 1,000 with `truncated: true`. `tracking_started` is the earliest `hour_utc`, or null.
+  - Any exception is swallowed. A fault is logged at WARNING on the `bullhorn_mcp.usage_log` logger once, and once more when writing works again.
+  - The file is created mode 0600 before WAL is switched on, so the `-wal` and `-shm` files get the same mode (review m5).
+- **P7 (report).** `usage_log.report(start_date, end_date, group_by, tz)` selects a UTC window one day wider than the local date range on each side, converts each stored hour to the zone with `zoneinfo` (tzdata is a dependency since CR49) and keeps the hours whose local date is in range, so DST is exact. The conversion is done once per distinct hour (review m3). `week` is the ISO week labelled `YYYY-Www`, `month` is `YYYY-MM`, `day` is `YYYY-MM-DD`, `hour` is `YYYY-MM-DD HH:MM`, the local start of the bucket (`HH:00` in whole-hour zones). Rows are capped at 1,000 with `truncated: true`. `tracking_started` is the earliest recorded hour in the same zone and form as an `hour` label, or null (review m2). `not_yet_saved` and `not_counted` appear only when non-zero (review m4).
 - **P8 (admin gate).** `_usage_admin_error()` in server.py returns None or the `not_authorized` envelope:
   - `MCP_TRANSPORT` is `stdio`: allowed.
   - Otherwise the caller's `current_user()` must be in `BULLHORN_USAGE_ADMINS` (comma-separated, trimmed, lowercased, read per call). Unset, empty, or `(none)` refuses.
   Sprint 48 reuses this helper.
-- **P9 (tool args).** `get_api_usage(start_date: str | None = None, end_date: str | None = None, group_by: list[str] | None = None, timezone: str = "Europe/Dublin")`. Defaults: `end_date` is today in `timezone`, `start_date` is `end_date` minus 6 days, `group_by` is `["day"]`. Invalid input gives an `invalid_argument` error envelope naming the bad value:
+  - Review m7: this is the first access decision (not attribution) keyed on the `email` / `preferred_username` claims. Admins by email is owner-approved (CR51 assumption 2) and is unchanged; the README states who can change those claims.
+- **P9 (tool args).** `get_api_usage(start_date: str | None = None, end_date: str | None = None, group_by: list[str] | str | None = None, timezone: str = "Europe/Dublin")`. A string `group_by` is one key or a comma-separated list (review m1). Defaults: `end_date` is today in `timezone`, `start_date` is `end_date` minus 6 days, `group_by` is `["day"]`. Invalid input gives an `invalid_argument` error envelope naming the bad value:
   - a date that is not `YYYY-MM-DD`;
   - start after end;
   - an unknown group key;
@@ -4891,7 +4894,7 @@ Cite symbols, not line numbers (Sprint 46 learning).
 
 - [x] Full suite green (`.venv/bin/pytest -q`: 1821 passed, 2026-12-08); prior E2E suites still pass.
 - [x] The real `~/.local/state/bullhorn-mcp/api-usage.sqlite3` is not created or changed by the test run (P10 holds). Checked 2026-12-08: the file did not exist before the suite and does not exist after it, nor after the live check.
-- [x] NFR-8 delta recorded (P11): `get_api_usage` adds 511 characters (description 227, argument descriptions 284), against a target of under 900. Offline `mcp.list_tools()` total of descriptions plus argument descriptions went from 33,525 (44 tools) to 34,036 (45 tools).
+- [x] NFR-8 delta recorded (P11): `get_api_usage` adds 511 characters (description 227, argument descriptions 284), against a target of under 900. Offline `mcp.list_tools()` total of descriptions plus argument descriptions went from 33,525 (44 tools) to 34,036 (45 tools). After the review fixes (2026-12-08): 539 characters (description 255, argument descriptions 284), total 34,064.
 - [x] README and `.env.example` updated; tool count 45 everywhere.
 - [x] Local commit `feat: CR51 Bullhorn API call usage log (Sprint 47)`; no push. Tag v0.0.62 after the review cycle passes.
 
@@ -4906,17 +4909,17 @@ Choices made during the build, for the reviewer:
 - **`hour_utc` format is `YYYY-MM-DDTHH:00Z`.** It sorts as text, so range filters and `MIN()` work; `tracking_started` returns it as stored (UTC).
 - **`report` selects a UTC window padded by a day each side**, converts each hour to the chosen zone and keeps those whose local date is in range. `total` is computed before the 1,000 row cap. The `truncated` key appears only when rows were cut.
 - **Hour labels are `YYYY-MM-DD HH:MM` of the local bucket start.** That is `HH:00` in every whole-hour zone (Dublin included) and stays correct in half-hour zones. On the autumn clock change two UTC hours share one local label and are added together.
-- **A failed write drops the cached connection**, so the next request reopens it; a fault is not sticky.
+- **A failed write drops the cached connection**, so the next request reopens it; a fault is not sticky. (Review M2: a locked database now keeps the connection, and the count is held, not lost.)
 - **The test fixture also redirects the default path**, not only the env var, in case a test clears the environment.
-- **`get_api_usage` checks the admin gate before validating arguments**, so a refused caller learns nothing else. A database read failure returns a `usage_log_unavailable` envelope (a new error name). An empty `group_by` list means the default. Dates outside 2000 to 2100 are `invalid_argument`: years at the edge of the calendar overflowed the date arithmetic and came back as `usage_log_unavailable` (found before the commit, fixed, 4 cases added).
+- **`get_api_usage` checks the admin gate before validating arguments.** FastMCP checks argument types against the schema before the tool runs, so a refused caller who sends a wrong type (a number for a date, say) gets a schema error first; a wrong value of the right type gets `not_authorized` (review m1). A database read failure returns a `usage_log_unavailable` envelope (a new error name). An empty `group_by` list means the default. Dates outside 2000 to 2100 are `invalid_argument`: years at the edge of the calendar overflowed the date arithmetic and came back as `usage_log_unavailable` (found before the commit, fixed, 4 cases added).
 - **The localhost HTTP test starts uvicorn with `ws="none"`**, so the suite stays free of the `websockets` deprecation warnings uvicorn otherwise prints.
 - **The admin gate bypass is the exact value `stdio`** of `_transport_mode` (the variable `_build_auth` uses). `(none)` is refused before the list is read.
 - **Tool attribution of cold-start auth:** the auth requests are attributed to whichever tool first needed a session (seen in the live check). Requests at startup (enrichment) record tool `(none)`.
 
 Noticed, not changed:
 - `report` reads under the same lock `record` uses, so a report over a very long range briefly holds up counting (requests wait, none are lost).
-- `tracking_started` is a UTC hour while the rows are in the chosen timezone.
-- Any process that imports the client now records, so read-only live scripts on a dev machine create and fill a usage database in that machine's home directory unless `BULLHORN_USAGE_DB` is set. That is the dev machine's own count, not the box's (CR51 non-goal).
+- `tracking_started` is a UTC hour while the rows are in the chosen timezone. (Changed by review m2: it is now in the chosen timezone.)
+- Any process that imports the client now records, so read-only live scripts on a dev machine create and fill a usage database in that machine's home directory unless `BULLHORN_USAGE_DB` is set. (Changed by the owner, review O1: recording is off unless the server's `main()` switches it on.)
 - The main server test file still cannot be named in a shell command on the dev machine (privacy plugin, m12); its two-line change (tool count 45, `get_api_usage` registered) was made with the Edit tool and ran in the full suite.
 
 ### Expected test count after Sprint 47
