@@ -735,47 +735,53 @@ class TestEndToEnd:
         ]
         assert json.loads(refused.content[0].text)["error"] == "not_authorized"
 
-    def test_e2e_caller_text_in_entity_is_not_stored(self, real_client):
-        """A tool's entity argument reaches the request path. Neither free text nor a made-up
-        name that Bullhorn rejects reaches the table. Each name gets the answer Bullhorn gave
-        to that form of name on read-only GETs (2026-12-08): `errors.unknownEntity` /
-        `errors.searchUnknownEntity` for a name in Bullhorn's own form (`SecretCo`), and
-        `errors.badCommand` for any other form (`jane_doe`, a path with spaces or slashes)."""
+    def test_e2e_caller_text_in_a_tool_argument_is_not_stored(self, real_client):
+        """Tool arguments reach the request path: the entity of search_entities and
+        query_entities, and the filter ID of search_notes (an untyped dict). Neither free text
+        nor a made-up name reaches the table, whether Bullhorn answers 400 `errors.badCommand`
+        (its live answer to these paths, read-only GETs 2026-12-08) or fails some other way."""
         calls = [
             ("search_entities", {"entity": "Candidate/jane.doe@example.com/Secret Co", "query": "id:1"}),
             ("query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}),
             ("search_entities", {"entity": "SecretCo", "query": "id:1"}),
             ("query_entities", {"entity": "jane_doe", "where": "id=1"}),
+            ("search_notes", {"query": "visa", "entity_filter": {"type": "Candidate", "id": "jane_doe"}}),
+            ("search_notes", {"query": "visa", "entity_filter": {"type": "Candidate", "id": "JaneDoe"}}),
         ]
 
         async def run():
             async with fastmcp.Client(server.mcp) as c:
+                # A real request first, so the real names are accepted as on a running server.
+                await c.call_tool("get_job", {"job_id": 51437})
                 for tool, args in calls:
                     await c.call_tool(tool, args, raise_on_error=False)
 
-        def unknown(request):
-            path = request.url.path
-            if not path.endswith("/SecretCo"):
-                return httpx.Response(400, json={
-                    "errorMessage": f"Unknown or badly structured command: {path}.",
-                    "errorMessageKey": "errors.badCommand",
-                })
-            if "/search/" in path:
-                return httpx.Response(400, json={
-                    "errorMessage": "Unknown search entity SecretCo.",
-                    "errorMessageKey": "errors.searchUnknownEntity", "errorCode": 400,
-                })
-            return httpx.Response(404, json={
-                "errorMessage": "Unknown entity 'SecretCo'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404,
+        def bad_command(request):
+            return httpx.Response(400, json={
+                "errorMessage": f"Unknown or badly structured command: {request.url.path}.",
+                "errorMessageKey": "errors.badCommand",
             })
 
-        with respx.mock(assert_all_called=False) as router:
-            router.route(host="rest99.bullhornstaffing.com").mock(side_effect=unknown)
-            asyncio.run(run())
-            assert router.calls.call_count >= len(calls)
+        for answer in (bad_command, httpx.Response(500, json={"errorMessage": "Server error"}), httpx.ConnectError("down")):
+            usage_log._reset()
+            usage_log.enable()
+            with respx.mock(assert_all_called=False) as router:
+                router.get(f"{REST}/entity/JobOrder/51437").mock(
+                    return_value=httpx.Response(200, json={"data": {"id": 51437, "title": "Controller"}})
+                )
+                failing = router.route(host="rest99.bullhornstaffing.com").mock(side_effect=answer)
+                asyncio.run(run())
+                assert failing.call_count >= len(calls)
+                paths = [call.request.url.path for call in failing.calls]
 
-        endpoints = {r["endpoint"] for r in _rows()}
-        assert endpoints
-        assert endpoints <= {"search/{other}", "search/{other}/{other}/{other}", "query/{other}", "meta/{other}",
-                             "meta/{other}/{other}/{other}"}
-        assert {"search/{other}", "query/{other}"} <= endpoints
+            # Precondition: the made-up text really was in the request paths.
+            assert any("jane_doe" in p for p in paths) and any("SecretCo" in p for p in paths)
+            assert any(p.endswith("/entity/Candidate/JaneDoe/notes") for p in paths)
+
+            endpoints = {r["endpoint"] for r in _rows()}
+            assert "entity/JobOrder/{id}" in endpoints
+            stored = " ".join(endpoints)
+            for text in ("jane", "Jane", "Secret", "Zzz", "example"):
+                assert text not in stored, (text, endpoints)
+            names = {seg for e in endpoints for seg in e.split("/")[1:]} - {"{id}", "{other}"}
+            assert names == {"JobOrder"}, endpoints

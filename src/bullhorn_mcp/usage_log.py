@@ -43,26 +43,21 @@ MAX_ROWS = 1000
 _MAX_SEGMENTS = 4
 _ID_SEGMENT = re.compile(r"\d+(,\d+)*")
 # A Bullhorn path word (entity, association, action): a letter, then letters,
-# digits or underscores. The longest real one is 31 characters. Anything else
-# in a path is caller text (an email, a phrase) and is stored as `{other}`.
+# digits or underscores. The longest real one is 31 characters.
 _NAME_SEGMENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
 _OTHER_SEGMENT = "{other}"
-# How Bullhorn says the entity in the path is not one it knows (seen live
-# 2026-12-08, read-only GETs). The JSON body's `errorMessageKey` is one of:
-# - `errors.unknownEntity` (404 on /query, /meta, /entity) or
-#   `errors.searchUnknownEntity` (400 on /search), for a made-up name in
-#   Bullhorn's own form, e.g. `SecretCo`;
-# - `errors.badCommand` (400, "Unknown or badly structured command"), for a
-#   name in any other form, e.g. `jane_doe` or `candidate`. A real entity gets
-#   this too when the rest of the path is wrong (an unknown association), and
-#   is then stored as `{other}` as well.
-# /entityFiles and /file send no key, only the message in _UNKNOWN_FILE_ENTITY.
-# The key is compared whole and the message from its start, because Bullhorn
-# repeats caller text inside other messages ("Invalid field 'unknownEntity'").
-# Other errors on a real entity carry other keys (`errors.badSearchQuery`,
-# `errors.missingParameter`, `errors.invalidField`, `errors.entityNotFound`).
-_UNKNOWN_ENTITY_KEYS = frozenset({"errors.unknownEntity", "errors.searchUnknownEntity", "errors.badCommand"})
-_UNKNOWN_FILE_ENTITY = re.compile(r"Invalid value '.*' for 'entityName' must be one of ", re.DOTALL)
+# First segments whose whole path is fixed text in auth.py and client.py
+# (`oauth/token`, `resume/parseToCandidate`, `settings/fileTypeList,...`). No
+# tool argument reaches these paths, so they are stored as written.
+_FIXED_PATHS = frozenset({"oauth", "login", "resume", "settings"})
+# Every other path is built from tool arguments (the entity, and for some tools
+# the ID). A word in such a path is stored as written only if Bullhorn has
+# accepted it: it is in a request that got a 2xx answer, now or earlier in this
+# process. Until then it is stored as `{other}`. This does not depend on what
+# Bullhorn's error says, so text a caller makes up (`jane_doe`, `SecretCo`)
+# never makes a row of its own, wherever in the path it lands. The set only
+# ever holds real Bullhorn names, so it stays small.
+_accepted_names: set[str] = set()
 # Sorts lexically in time order, so range filters and MIN() work on the text.
 _HOUR_FMT = "%Y-%m-%dT%H:00Z"
 
@@ -118,12 +113,13 @@ def enable() -> None:
 
 
 def _reset() -> None:
-    """Back to the state at import: recording off, nothing held, connection closed. For tests."""
+    """Back to the state at import: recording off, nothing held, no accepted names, connection closed. For tests."""
     global _enabled, _lost, _retry_at, _fault_logged
     close()
     with _pending_lock:
         _pending.clear()
         _lost = 0
+    _accepted_names.clear()
     _enabled = False
     _retry_at = 0.0
     _fault_logged = False
@@ -276,59 +272,53 @@ def _flush_at_exit() -> None:
     _flush(wait=True)
 
 
-def _unknown_entity(response: Any) -> bool:
-    """True when Bullhorn's response says the entity in the path does not exist. Never raises."""
-    try:
-        if response is None or response.status_code not in (400, 404):
-            return False
-        body = response.json()
-        if not isinstance(body, dict):
-            return False
-        if body.get("errorMessageKey") in _UNKNOWN_ENTITY_KEYS:
-            return True
-        return bool(_UNKNOWN_FILE_ENTITY.match(str(body.get("errorMessage") or "")))
-    except Exception:
-        return False
-
-
-def endpoint_family(endpoint: str, unknown_entity: bool = False) -> str:
+def endpoint_family(endpoint: str, accepted: bool = False) -> str:
     """Reduce a request path to its family, e.g. `/entity/Candidate/123` to `entity/Candidate/{id}`.
 
     The query string is dropped and at most 4 segments are kept. ID segments
-    (digits or comma-separated digits) become `{id}`. A segment is kept as
-    written only if it has the shape of a Bullhorn name (a letter, then up to
-    39 letters, digits or underscores); any other segment becomes `{other}`.
-    So no record IDs, query values, addresses or phrases are stored.
+    (digits or comma-separated digits) become `{id}`. Any other segment after
+    the first is kept as written only if it has the shape of a Bullhorn name
+    and Bullhorn has accepted it: `accepted` is true (this request got a 2xx
+    answer), or the name was in an earlier request that did. Everything else
+    becomes `{other}`. So no record IDs, query values, addresses, phrases or
+    made-up names are stored.
 
-    The entity (the second segment) comes from a tool argument and is the only
-    caller text in a path. With `unknown_entity` (Bullhorn answered that it
-    does not know the entity or the command, see _UNKNOWN_ENTITY_KEYS) it is
-    stored as `{other}` too, so a made-up name of the right shape
-    (`NotAnEntity`, `jane_doe`) makes no row of its own. What is left: a
-    made-up name whose request fails with none of those answers (no response
-    at all, a 5xx, a 401, or any other error Bullhorn gives before it looks at
-    the entity) is stored as written.
+    The cost: a request that fails before any request with the same names has
+    succeeded in this process (after a restart, or on an endpoint that never
+    succeeds) is stored with `{other}` in their place, e.g. `search/{other}`.
+
+    Paths in _FIXED_PATHS hold no tool argument and are kept as written.
     """
     path = str(endpoint).split("?", 1)[0]
-    segments = [s for s in path.split("/") if s]
-    family = []
-    for segment in segments[:_MAX_SEGMENTS]:
+    segments = [s for s in path.split("/") if s][:_MAX_SEGMENTS]
+    if not segments:
+        return ""
+    if segments[0] in _FIXED_PATHS:
+        return "/".join(segments)
+    # The first segment is the REST verb, fixed text in client.py.
+    family = [segments[0] if _NAME_SEGMENT.fullmatch(segments[0]) else _OTHER_SEGMENT]
+    for segment in segments[1:]:
         if _ID_SEGMENT.fullmatch(segment):
             family.append("{id}")
-        elif _NAME_SEGMENT.fullmatch(segment):
+        elif _NAME_SEGMENT.fullmatch(segment) and (accepted or segment in _accepted_names):
             family.append(segment)
         else:
             family.append(_OTHER_SEGMENT)
-    if unknown_entity and len(family) > 1:
-        family[1] = _OTHER_SEGMENT
     return "/".join(family)
+
+
+def _is_2xx(status: Any) -> bool:
+    try:
+        return 200 <= int(status) < 300
+    except (TypeError, ValueError):
+        return False
 
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def record(kind: str, method: str, endpoint: str, status: Any, response: Any = None) -> None:
+def record(kind: str, method: str, endpoint: str, status: Any) -> None:
     """Count one HTTP request sent to Bullhorn. Never raises, never waits for a lock.
 
     Does nothing unless `enable()` has been called (the MCP server does that).
@@ -345,20 +335,24 @@ def record(kind: str, method: str, endpoint: str, status: Any, response: Any = N
         endpoint: REST path (reduced to its family here), or one of the fixed
             auth names `oauth/authorize`, `oauth/token`, `login`. Never pass an
             auth URL: it carries credentials.
-        status: HTTP status code, or `error` when no response arrived.
-        response: The REST response, when there is one. It is only read to see
-            whether Bullhorn said the entity does not exist (see `endpoint_family`).
+        status: HTTP status code, or `error` when no response arrived. A 2xx
+            status also marks the names in the path as accepted by Bullhorn
+            (see `endpoint_family`).
     """
     if not _enabled:
         return
     try:
+        accepted = _is_2xx(status)
+        family = endpoint_family(endpoint, accepted)
+        if accepted:
+            _accepted_names.update(s for s in family.split("/")[1:] if s not in ("{id}", _OTHER_SEGMENT))
         row = (
             _now_utc().strftime(_HOUR_FMT),
             call_context.current_user(),
             call_context.current_tool.get(),
             str(kind),
             str(method).upper(),
-            endpoint_family(endpoint, _unknown_entity(response)),
+            family,
             str(status),
         )
         global _lost

@@ -63,7 +63,7 @@ def _hold_write_lock():
         ("/file/Candidate/173063/328152", "file/Candidate/{id}/{id}"),
         # A segment that only contains digits among letters is a name, not an id.
         ("/entity/Candidate/123/customText1", "entity/Candidate/{id}/customText1"),
-        # Caller text in a path (the entity is a tool argument) is never stored.
+        # Text that cannot be a name is never stored, accepted or not.
         ("/search/Candidate/jane.doe@example.com/Secret Co", "search/Candidate/{other}/{other}"),
         ("/query/Zzz Not An Entity 12345", "query/{other}"),
         ("/meta/O'Brien", "meta/{other}"),
@@ -80,7 +80,8 @@ def _hold_write_lock():
     ],
 )
 def test_endpoint_family_parametrised(endpoint, family):
-    assert usage_log.endpoint_family(endpoint) == family
+    """The family of a request Bullhorn accepted (2xx): names are kept as written."""
+    assert usage_log.endpoint_family(endpoint, accepted=True) == family
 
 
 @pytest.mark.parametrize(
@@ -90,64 +91,77 @@ def test_endpoint_family_parametrised(endpoint, family):
         ("/query/jane_doe", "query/{other}"),
         ("/meta/Zzz1", "meta/{other}"),
         ("/entity/Zzz1/1", "entity/{other}/{id}"),
+        ("/entity/Candidate/jane_doe/notes", "entity/{other}/{other}/{other}"),
         ("/entityFiles/Zzz1/1", "entityFiles/{other}/{id}"),
-        ("/file/Zzz1/1/raw", "file/{other}/{id}/raw"),
-        # Nothing to replace when the path has no entity segment.
-        ("/settings", "settings"),
+        ("/file/Zzz1/1/raw", "file/{other}/{id}/{other}"),
+        ("/search", "search"),
+        # Paths that are fixed text in auth.py and client.py hold no tool argument.
+        ("oauth/authorize", "oauth/authorize"),
+        ("oauth/token", "oauth/token"),
+        ("login", "login"),
+        ("/resume/parseToCandidate", "resume/parseToCandidate"),
+        ("/resume/parseToCandidateViaJson", "resume/parseToCandidateViaJson"),
+        ("/settings/fileTypeList,clientCorporationFileTypeList", "settings/fileTypeList,clientCorporationFileTypeList"),
+        ("", ""),
     ],
 )
-def test_endpoint_family_unknown_entity_replaces_the_entity_segment(endpoint, family):
-    assert usage_log.endpoint_family(endpoint, unknown_entity=True) == family
+def test_endpoint_family_keeps_no_name_bullhorn_has_not_accepted(endpoint, family):
+    """Not a 2xx and nothing accepted before: every name after the verb is `{other}`."""
+    assert usage_log._accepted_names == set()
+    assert usage_log.endpoint_family(endpoint) == family
 
 
-# Bullhorn's own answers to made-up and real entities (live, read-only GETs, 2026-12-08).
-UNKNOWN_QUERY = (404, {"errorMessage": "Unknown entity 'Zzz1'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404})
-UNKNOWN_SEARCH = (400, {"errorMessage": "Unknown search entity Zzz1.", "errorMessageKey": "errors.searchUnknownEntity", "errorCode": 400})
-UNKNOWN_FILE = (400, {"errorMessage": "Invalid value 'Zzz1' for 'entityName' must be one of [Appointment, Candidate, JobOrder]"})
-BAD_COMMAND = (400, {"errorMessage": "Unknown or badly structured command: /query/jane_doe.", "errorMessageKey": "errors.badCommand"})
-BAD_QUERY = (400, {"errorMessage": "Bad Query: {0}", "errorMessageKey": "errors.badSearchQuery"})
-# Bullhorn repeats caller text in its messages: fields=unknownEntity on a real entity.
-ECHOED_FIELD = (400, {"errorMessage": "Invalid field 'unknownEntity' at position 1.", "errorMessageKey": "errors.invalidField", "errorCode": 400})
-MISSING_PARAMETER = (400, {"errorMessage": "Missing parameter where.", "errorMessageKey": "errors.missingParameter", "errorCode": 400})
-NOT_FOUND = (404, {"errorMessage": "Entity not found.", "errorMessageKey": "errors.entityNotFound", "errorCode": 404})
+def test_names_are_accepted_by_a_2xx_and_then_kept_on_failures():
+    usage_log.record("rest", "GET", "/entity/Candidate/173063/notes", 404)
+    usage_log.record("rest", "GET", "/entity/Candidate/173063/notes", 200)
+    usage_log.record("rest", "GET", "/entity/Candidate/173063/notes", 404)
+    usage_log.record("rest", "GET", "/search/Candidate", "error")
+    usage_log.record("rest", "GET", "/search/JobOrder", 500)
+
+    assert usage_log._accepted_names == {"Candidate", "notes"}
+    assert sorted((r["endpoint"], r["status"], r["count"]) for r in _rows()) == [
+        ("entity/Candidate/{id}/notes", "200", 1),
+        ("entity/Candidate/{id}/notes", "404", 1),
+        ("entity/{other}/{id}/{other}", "404", 1),
+        ("search/Candidate", "error", 1),
+        ("search/{other}", "500", 1),
+    ]
 
 
+@pytest.mark.parametrize("status", [400, 401, 404, 500, 302, "error", None, "2xx"])
 @pytest.mark.parametrize(
-    "status, body, expected",
+    "path, family",
     [
-        (*UNKNOWN_QUERY, True),
-        (*UNKNOWN_SEARCH, True),
-        (*UNKNOWN_FILE, True),
-        (*BAD_COMMAND, True),
-        (*BAD_QUERY, False),
-        (*ECHOED_FIELD, False),
-        (*MISSING_PARAMETER, False),
-        (*NOT_FOUND, False),
-        # Caller text that only looks like an answer: the key decides, and the file message from its start.
-        (400, {"errorMessage": "Invalid field 'errors.badCommand' at position 1.", "errorMessageKey": "errors.invalidField"}, False),
-        (400, {"errorMessage": "Bad Query: Invalid value 'x' for 'entityName' must be one of [a]", "errorMessageKey": "errors.badSearchQuery"}, False),
-        (400, ["errors.unknownEntity"], False),
-        # The words in a body only count on a 400 or 404.
-        (200, UNKNOWN_QUERY[1], False),
-        (500, UNKNOWN_QUERY[1], False),
+        ("/search/SecretCo", "search/{other}"),
+        ("/query/jane_doe", "query/{other}"),
+        ("/search/candidate", "search/{other}"),
+        ("/meta/JaneDoe", "meta/{other}"),
+        # A made-up word in the ID position (search_notes takes the ID from an untyped dict).
+        ("/entity/Candidate/jane_doe/notes", "entity/Candidate/{other}/notes"),
+        ("/entity/Candidate/JaneDoe", "entity/Candidate/{other}"),
+        ("/entity/Candidate/173063/SecretThing", "entity/Candidate/{id}/{other}"),
+        ("/entityFiles/jane_doe/1", "entityFiles/{other}/{id}"),
     ],
 )
-def test_unknown_entity_reads_bullhorns_answer(status, body, expected):
-    assert usage_log._unknown_entity(httpx.Response(status, json=body)) is expected
+def test_made_up_names_never_make_a_row_whatever_bullhorn_answers(path, family, status):
+    """The rule does not read Bullhorn's error, so it holds for every failure, on a server
+    where the real names in the path have been accepted before."""
+    usage_log.record("rest", "GET", "/entity/Candidate/173063/notes", 200)
+
+    usage_log.record("rest", "GET", path, status)
+
+    endpoints = {r["endpoint"] for r in _rows()}
+    assert endpoints == {"entity/Candidate/{id}/notes", family}
+    assert usage_log._accepted_names == {"Candidate", "notes"}
 
 
-def test_unknown_entity_never_raises():
-    class Broken:
-        status_code = 404
+def test_reset_forgets_accepted_names():
+    usage_log.record("rest", "GET", "/search/Candidate", 200)
+    assert usage_log._accepted_names == {"Candidate"}
 
-        @property
-        def text(self):
-            raise RuntimeError("body not readable")
+    usage_log._reset()
 
-    assert usage_log._unknown_entity(None) is False
-    assert usage_log._unknown_entity(httpx.Response(404, text="errors.unknownEntity, not JSON")) is False
-    assert usage_log._unknown_entity(Broken()) is False
-    assert usage_log._unknown_entity(object()) is False
+    assert usage_log._accepted_names == set()
 
 
 def test_record_upserts_count():
@@ -405,7 +419,7 @@ def test_held_counts_are_capped_and_the_report_says_how_many_were_dropped(monkey
     monkeypatch.setattr(usage_log, "_MAX_PENDING_ROWS", 2)
     monkeypatch.setattr(usage_log, "_connection", broken)
     for entity in ("A", "B", "C", "D", "A"):
-        usage_log.record("rest", "GET", f"/search/{entity}", 200)
+        usage_log.record("rest", "GET", f"/search/{entity}", 200)  # 2xx: the names are kept
 
     assert sorted(k[5] for k in usage_log._pending) == ["search/A", "search/B"]
     assert sum(usage_log._pending.values()) == 3
@@ -638,7 +652,13 @@ def _counts():
 
 @pytest.fixture
 def rest_client(mock_session):
-    """A real BullhornClient over a mocked auth that always serves mock_session."""
+    """A real BullhornClient over a mocked auth that always serves mock_session.
+
+    The names in these tests' paths are marked as accepted, as on a running server where
+    the endpoints have answered 2xx before; then a failed request keeps its endpoint.
+    `test_first_failure_before_any_success_hides_the_names` covers the other case.
+    """
+    usage_log._accepted_names.update({"JobOrder", "Candidate", "raw"})
     auth = Mock(spec=BullhornAuth)
     type(auth).session = PropertyMock(return_value=mock_session)
     return BullhornClient(auth)
@@ -671,52 +691,50 @@ def test_client_request_with_recording_off_succeeds_and_writes_nothing(rest_clie
 
 
 @respx.mock
+def test_first_failure_before_any_success_hides_the_names(mock_session):
+    """Nothing accepted yet (a fresh process): the 401 has no names, the 200 retry has them,
+    and a failure after that keeps them."""
+    auth = Mock(spec=BullhornAuth)
+    type(auth).session = PropertyMock(return_value=mock_session)
+    client = BullhornClient(auth)
+    respx.get(f"{mock_session.rest_url}{ENTITY_URL}").mock(
+        side_effect=[httpx.Response(401), httpx.Response(200, json={"data": {"id": 51437}}), httpx.Response(500)]
+    )
+    with patch.object(client, "_refresh_after_401", return_value=mock_session):
+        client._request("GET", ENTITY_URL)
+    with pytest.raises(BullhornAPIError):
+        client._request("GET", ENTITY_URL)
+
+    assert _counts() == {
+        ("rest", "GET", "entity/{other}/{id}", "401"): 1,
+        ("rest_retry", "GET", ENTITY_FAMILY, "200"): 1,
+        ("rest", "GET", ENTITY_FAMILY, "500"): 1,
+    }
+
+
+# Bullhorn's own answers to made-up names (live, read-only GETs, 2026-12-08). The rule does
+# not read them; they are here so the requests fail the way they really do.
+UNKNOWN_QUERY = (404, {"errorMessage": "Unknown entity 'Zzz1'.", "errorMessageKey": "errors.unknownEntity", "errorCode": 404})
+BAD_COMMAND = (400, {"errorMessage": "Unknown or badly structured command: /query/jane_doe.", "errorMessageKey": "errors.badCommand"})
+
+
+@respx.mock
 @pytest.mark.parametrize(
     "path, answer, family, status",
     [
-        # Each path is paired with the answer Bullhorn gave to that form of name (live, 2026-12-08).
         ("/query/Zzz1", UNKNOWN_QUERY, "query/{other}", "404"),
-        ("/search/SecretCo", UNKNOWN_SEARCH, "search/{other}", "400"),
-        ("/entityFiles/jane_doe/1", UNKNOWN_FILE, "entityFiles/{other}/{id}", "400"),
         ("/query/jane_doe", BAD_COMMAND, "query/{other}", "400"),
-        ("/search/candidate", BAD_COMMAND, "search/{other}", "400"),
-        ("/entity/jane_doe/1", BAD_COMMAND, "entity/{other}/{id}", "400"),
-        # Errors on a real entity keep its endpoint: only Bullhorn's "unknown" answers hide it.
-        ("/search/Candidate", BAD_QUERY, "search/Candidate", "400"),
-        ("/entity/Candidate/173063", ECHOED_FIELD, "entity/Candidate/{id}", "400"),
-        ("/query/JobOrder", MISSING_PARAMETER, "query/JobOrder", "400"),
-        ("/entity/JobOrder/999999999", NOT_FOUND, "entity/JobOrder/{id}", "404"),
+        ("/entity/Candidate/jane_doe/notes", BAD_COMMAND, "entity/Candidate/{other}/{other}", "400"),
+        ("/search/SecretCo", (500, {"errorMessage": "Server error"}), "search/{other}", "500"),
     ],
 )
-def test_made_up_entity_bullhorn_rejects_is_not_stored(rest_client, mock_session, path, answer, family, status):
+def test_made_up_name_in_a_failed_request_is_not_stored(rest_client, mock_session, path, answer, family, status):
     respx.get(f"{mock_session.rest_url}{path}").mock(return_value=httpx.Response(answer[0], json=answer[1]))
 
     with pytest.raises(BullhornAPIError):
         rest_client._request("GET", path)
 
     assert _counts() == {("rest", "GET", family, status): 1}
-
-
-@respx.mock
-def test_made_up_entity_rejected_on_the_retry_and_on_multipart_is_not_stored(rest_client, mock_session):
-    respx.get(f"{mock_session.rest_url}/query/Zzz1").mock(
-        side_effect=[httpx.Response(401), httpx.Response(UNKNOWN_QUERY[0], json=UNKNOWN_QUERY[1])]
-    )
-    respx.put(f"{mock_session.rest_url}/file/Zzz1/1/raw").mock(
-        return_value=httpx.Response(UNKNOWN_FILE[0], json=UNKNOWN_FILE[1])
-    )
-    with patch.object(rest_client, "_refresh_after_401", return_value=mock_session):
-        with pytest.raises(BullhornAPIError):
-            rest_client._request("GET", "/query/Zzz1")
-    with pytest.raises(BullhornAPIError):
-        rest_client._request_multipart("PUT", "/file/Zzz1/1/raw", MULTIPART_FILES)
-
-    assert _counts() == {
-        # The 401 carries no verdict on the entity, so that one row keeps the name as sent.
-        ("rest", "GET", "query/Zzz1", "401"): 1,
-        ("rest_retry", "GET", "query/{other}", "404"): 1,
-        ("rest", "PUT", "file/{other}/{id}/raw", "400"): 1,
-    }
 
 
 @respx.mock

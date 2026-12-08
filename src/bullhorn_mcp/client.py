@@ -188,7 +188,7 @@ class BullhornClient:
             except httpx.HTTPError:
                 usage_log.record("rest", method, endpoint, "error")
                 raise
-            usage_log.record("rest", method, endpoint, response.status_code, response)
+            usage_log.record("rest", method, endpoint, response.status_code)
 
             if response.status_code == 401:
                 # Session expired, force refresh and retry
@@ -199,7 +199,7 @@ class BullhornClient:
                 except httpx.HTTPError:
                     usage_log.record("rest_retry", method, endpoint, "error")
                     raise
-                usage_log.record("rest_retry", method, endpoint, response.status_code, response)
+                usage_log.record("rest_retry", method, endpoint, response.status_code)
 
             if response.status_code not in (200, 201):
                 raise BullhornAPIError(
@@ -247,7 +247,7 @@ class BullhornClient:
             except httpx.HTTPError:
                 usage_log.record("rest", method, endpoint, "error")
                 raise
-            usage_log.record("rest", method, endpoint, response.status_code, response)
+            usage_log.record("rest", method, endpoint, response.status_code)
 
             if response.status_code == 401:
                 session = self._refresh_after_401(headers["BhRestToken"])
@@ -257,7 +257,7 @@ class BullhornClient:
                 except httpx.HTTPError:
                     usage_log.record("rest_retry", method, endpoint, "error")
                     raise
-                usage_log.record("rest_retry", method, endpoint, response.status_code, response)
+                usage_log.record("rest_retry", method, endpoint, response.status_code)
 
             if response.status_code not in (200, 201):
                 raise BullhornAPIError(
