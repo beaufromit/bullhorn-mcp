@@ -2251,7 +2251,7 @@ def _positive_record_id(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        value = str(value)
+        return value if 0 < value < 10**10 else None  # no str(): it raises past 4,300 digits
     if isinstance(value, str) and _RECORD_ID.fullmatch(value):
         return int(value)
     return None

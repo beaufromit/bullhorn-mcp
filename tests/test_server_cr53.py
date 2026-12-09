@@ -132,6 +132,13 @@ class TestSearchNotesFilterIdRejected:
         assert result["error"] == "invalid_argument"
         _nothing_sent(mock_client)
 
+    def test_int_past_str_digit_limit_sends_nothing(self, mock_client):
+        # Kept out of BAD_IDS: repr() of this int raises, which would break the test ids.
+        result = json.loads(server.search_notes("visa", entity_filter={"type": "Candidate", "id": 10**5000}))
+
+        assert result["error"] == "invalid_argument"
+        _nothing_sent(mock_client)
+
     def test_bad_id_on_client_corporation_sends_nothing(self, mock_client):
         result = json.loads(
             server.search_notes("visa", entity_filter={"type": "ClientCorporation", "id": "10666?"})

@@ -299,8 +299,8 @@ class TestTranscribeOverlaps:
         assert (grouped["totals"]["transcribe"], grouped["totals"]["transcribe_meetings"]) == (3 + 1 + 3 + 3, 4)
 
     def test_t48_5_example_shape(self, client, api):
-        invites = [appt(i, begin_min=13 * 60, length=210, subject="The Panel - Dax lunch", uuid=f"d{i}") for i in range(1, 6)]
-        set_rows(api.appt, invites + [appt(6, begin_min=13 * 60, length=30)])
+        invites = [appt(i, begin_min=13 * 60 - 600, length=210, subject="The Panel - Dax lunch", uuid=f"d{i}") for i in range(1, 6)]
+        set_rows(api.appt, invites + [appt(6, begin_min=13 * 60 - 600, length=30)])
         r = run(client)
         assert (r["totals"]["transcribe"], r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (1, 1, 5)
 
