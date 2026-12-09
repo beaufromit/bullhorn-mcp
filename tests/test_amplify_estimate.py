@@ -208,6 +208,7 @@ class TestTranscribeDaxInvites:
     @pytest.mark.parametrize("loc,desc", [
         ("Dax Restaurant", "Join https://teams.microsoft.com/l/meetup-join/abc"),
         ("Microsoft Teams Meeting", "Join https://teams.microsoft.com/l/meetup-join/MGQyDaxZ"),
+        ("Microsoft Teams Meeting", "Join https://teams.microsoft.com/l/meetup-join/abc The Panel - Dax lunch"),
     ])
     def test_dax_only_in_location_or_description_kept(self, client, api, loc, desc):
         set_rows(api.appt, [appt(1, subject="Lunch catch up", loc=loc, desc=desc)])

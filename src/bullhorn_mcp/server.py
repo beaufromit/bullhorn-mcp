@@ -1594,7 +1594,7 @@ def search_entities(
         # Probe once so the route is never rendered as a factual answer about the
         # caller's data.
         if (
-            (entity or "").strip().lower() == "note"
+            (entity or "").lower() == "note"
             and not envelope["data"]
             and not envelope["pagination"]["total"]
             and client.note_search_returns_results() is False

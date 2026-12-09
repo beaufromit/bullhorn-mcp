@@ -70,6 +70,12 @@ BAD_ENTITY_NAMES = [
     "",
     "  Note  ",
     "A" * 101,
+    "1Candidate",
+    "_Candidate",
+    "Cändidate",
+    "Candidate\n",
+    None,
+    5,
 ]
 
 GENERIC_TOOLS = ["search_entities", "query_entities", "get_entity_fields", "update_record"]
@@ -324,7 +330,7 @@ class TestGenericToolsEntityNameShape:
         result = json.loads(_call_generic(tool, entity))
 
         assert result["error"] == "invalid_entity"
-        if entity:
+        if isinstance(entity, str) and entity:
             assert entity not in json.dumps(result)  # the caller's text is never echoed
         _nothing_sent(mock_client)
         mock_client.update.assert_not_called()
