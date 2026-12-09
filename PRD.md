@@ -93,7 +93,7 @@ The MCP shall provide a tool that accepts a batch of companies and contacts and 
 
 ### FR-6: Update Records
 
-The MCP shall provide a tool to update fields on existing ClientCorporation and ClientContact records. The tool:
+The MCP shall provide a tool, `update_record`, to update fields on an existing record of any Bullhorn entity type, for example ClientCorporation, ClientContact or Candidate (wording corrected by CR53). The tool:
 
 - Accepts an entity type, entity ID, and a dictionary of field names to new values.
 - Supports standard fields and custom fields.
@@ -239,6 +239,10 @@ The MCP shall provide read tools for Bullhorn Note records:
 
 On ClientCorporation, `notes` is a text field ("Company Comments"), not a note association, so `GET /entity/ClientCorporation/{id}/notes` fails with a 500. `get_notes_for_entity(entity="ClientCorporation", ...)` shall read the `clientContactNotes` association instead, returning the notes of the company's contacts in the standard pagination envelope (FR-19). The `search_notes` `entity_filter` path shall use the same association when the filter type is ClientCorporation. All other entities keep the `/notes` association.
 
+### FR-16 Amendment 2: Note Search Filter Is Checked (CR53)
+
+When `search_notes` is given an `entity_filter`, the filter shall name one record. Its `type` shall be one of the supported note types (Candidate, ClientContact, ClientCorporation, JobOrder, Placement, Lead, Opportunity), written exactly. Its `id` shall be a positive whole number of at most 10 digits, given as a JSON integer or as a string of the digits 0 to 9 with no leading zero, which is read as that number. A filter with a missing, null or unsupported `type`, or a missing, null or invalid `id`, shall return an `invalid_argument` error with a hint showing the correct format, and no request shall be sent to Bullhorn. Leaving `entity_filter` out, or passing null or an empty object, runs the search across all notes as before.
+
 ### FR-17: Email Search
 
 The MCP shall provide a `search_emails` tool that searches `UserMessage` records in Bullhorn, representing emails tracked via the Bullhorn Email Integration:
@@ -282,7 +286,7 @@ All list, search, and query tools shall return responses wrapped in a standard p
 
 ### FR-20: Candidate Record Updates via update_record
 
-The `update_record` tool shall support `"Candidate"` as a valid entity type, in addition to the existing `"ClientContact"` and `"ClientCorporation"` support documented in FR-6. The implementation already applies the correct field-stripping and name-recomputation logic for Candidate payloads; this requirement formalises the advertised interface.
+The `update_record` tool accepts any Bullhorn entity type (FR-6). For `"Candidate"` it shall apply the handling below. The implementation already applies the correct field-stripping and name-recomputation logic for Candidate payloads; this requirement formalises the advertised interface.
 
 - The tool docstring shall list `"Candidate"` as a valid value for the `entity` parameter, alongside an example.
 - The `title` field is stripped from Candidate payloads with a warning (Candidate has no `title` field; `occupation` is correct for job title).
@@ -345,6 +349,7 @@ The MCP shall provide a `people_search_perplexity` tool for finding people (cand
   - Enrich Standard: fields written by `update_record` and `update_job`, divided by 5,000 (fractional).
   - Match: 1 for each distinct (job, day) with at least one candidate shortlisted by the MCP.
   - Transcribe: Teams meetings in the Bullhorn calendar that have ended and have a candidate or client contact linked, counted once per meeting for its organiser, 1 per started 30-minute block of scheduled length, 0 under 5 minutes. Read from Bullhorn at report time, for all consultants and any past period.
+    - FR-26 Amendment (CR54): A meeting whose subject contains the word Dax (any case, as a whole word) is a lunch invite, not a call, and is not counted; the report gives the number left out as `transcribe_dax_excluded`. Meetings of one organiser that overlap in time count as one meeting running from the earliest start to the latest end, on the day of the earliest start; the 30-minute and 5-minute rules apply to that span. Meetings that only touch (one ends as the next starts) stay separate, and meetings with no organiser are never joined.
   - Present: 2 per Bullhorn Sendout (CV sent), for the sending user. Read from Bullhorn at report time.
 - Enrich Advanced, Audit, Screen, Outreach and Live Transcribe are not counted. No currency price is applied.
 - Access is admin-only, with the same `BULLHORN_USAGE_ADMINS` list and stdio rule as FR-25.
@@ -364,6 +369,7 @@ The MCP shall explicitly reject any attempt to change a ClientContact's associat
 - All tools must handle Bullhorn API errors gracefully and return informative error messages.
 - Authentication errors must trigger session refresh and retry (existing behaviour).
 - Bulk operations must be resilient to individual record failures (skip and continue), halting only on 3 consecutive errors.
+- A tool argument that becomes part of a Bullhorn request path shall be checked before any request is sent. Entity names must have the shape of a Bullhorn name (a letter, then letters, digits or underscores, at most 100 characters). Record ids must be whole numbers. A bad value returns a structured error and sends nothing.
 
 ### NFR-4: Field Name Flexibility
 
@@ -478,8 +484,8 @@ As an automated agent, if 3 or more consecutive record creation errors occur dur
 
 ### Record Updates
 
-**US-12: Update fields on a contact or company**
-As a consultant, I want to update any standard or custom field on a ClientContact or ClientCorporation through a chat agent, so that I can enrich records without opening the Bullhorn UI.
+**US-12: Update fields on any record**
+As a consultant, I want to update any standard or custom field on any Bullhorn record, such as a ClientContact or ClientCorporation, through a chat agent, so that I can enrich records without opening the Bullhorn UI.
 - **Acceptance**: Updating `occupation` on ClientContact 67890 to "VP of Engineering" returns the full updated record with the new value confirmed.
 
 **US-13: See the updated record after a change**
@@ -624,7 +630,7 @@ As an admin, I want to ask Claude how many Bullhorn API calls the MCP made over 
 
 **US-58: Compare our usage with Amplify pricing**
 As an admin, I want to ask Claude how many Bullhorn Amplify activities our usage would have used over a period, by skill and by consultant, so that I can compare Amplify against our own tooling.
-- **Acceptance**: After a consultant shortlists two new candidates to one job and updates 3 fields with `update_record`, `get_amplify_estimate` for today shows them with Chat 2, Match 1 and Enrich Standard 0.0006, plus Transcribe and Present from that day's Bullhorn calendar and sendouts. A caller not listed in `BULLHORN_USAGE_ADMINS` gets `not_authorized`.
+- **Acceptance**: After a consultant shortlists two new candidates to one job and updates 3 fields with `update_record`, `get_amplify_estimate` for today shows them with Chat 2, Match 1 and Enrich Standard 0.0006, plus Transcribe and Present from that day's Bullhorn calendar and sendouts. Two Teams meetings of one consultant, 10:00 to 10:30 and 10:00 to 11:00, give Transcribe 2 and 1 meeting. A Teams meeting titled 'The Panel - Dax lunch' gives Transcribe 0 and `transcribe_dax_excluded` 1. A caller not listed in `BULLHORN_USAGE_ADMINS` gets `not_authorized`.
 
 ### Note Reading and Search
 
@@ -703,6 +709,10 @@ As a consultant, I want to add a note to a job, placement or opportunity and see
 **US-47: Company notes go to a contact**
 As a consultant, I want a clear redirect when I try to add a note to a company, and I want to be able to read a company's notes, so that notes land on the right person and I can see the company's history.
 - **Acceptance**: `add_note(entity="ClientCorporation", entity_id=10666, ...)` returns `company_notes_live_on_contacts` with the company's active contacts and makes no write. `get_notes_for_entity("ClientCorporation", 10666)` returns the notes of the company's contacts (no 500), and `search_notes(query, entity_filter={"type": "ClientCorporation", "id": 10666})` searches those same notes (no 500). Candidate, ClientContact and Lead notes behave as before.
+
+**US-59: A wrong record ID in a note search is refused**
+As a consultant, I want a note search with a wrong or incomplete record filter to say so, so that I never get notes from the wrong record, or an empty result that looks like a real answer.
+- **Acceptance**: `search_notes("visa", entity_filter={"type": "Candidate", "id": "173063"})` returns the same notes as `id=173063`. An id of `"abc"`, `0`, `1.5`, `173063.0`, `true`, `"0173063"`, `"173063,145635"` or `"173063/../.."` returns `invalid_argument` and sends no request to Bullhorn. A filter with no id (`{"type": "Candidate"}`), a null id, or an unsupported type (`{"type": "Contact", "id": 173063}`) also returns `invalid_argument`, with a hint showing the correct format, and does not run the search across all notes. `search_notes("visa")` with no filter behaves as before.
 
 ## 10. Input/Output Schemas
 
