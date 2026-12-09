@@ -267,3 +267,11 @@ def test_held_events_written_at_exit_flush(monkeypatch):
     assert _rows() == []
     amplify_log._flush_at_exit()
     assert len(_rows()) == 1
+
+
+def test_read_events_does_not_create_a_missing_file():
+    amplify_log._reset()  # recording off, nothing held
+    assert not amplify_log.db_path().exists()
+
+    assert amplify_log.read_events(*ALL) == ([], None, 0)
+    assert not amplify_log.db_path().exists()

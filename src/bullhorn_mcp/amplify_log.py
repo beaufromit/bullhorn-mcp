@@ -15,7 +15,7 @@ Standard) and one `match` event per shortlist call that created a JobSubmission
   and written by whichever thread gets the connection without waiting. A write
   that fails puts the events back; they go out with a later event, before a
   report, or at exit. `read_events` includes events still held, so a report's
-  totals are right even while the file cannot be written.
+  totals are right while writes fail, as long as the file can still be opened.
 - The database is opened lazily, never at import and not by `enable()`.
 """
 
@@ -281,17 +281,21 @@ def read_events(start_utc: datetime, end_utc: datetime) -> tuple[list[dict[str, 
     """Events with start_utc <= ts < end_utc, the earliest event's ts_utc, and the lost count.
 
     Held events are written first; any that still could not be written are
-    included from memory, so nothing recorded is missing from a report. Raises
-    sqlite3.Error if the database cannot be read.
+    included from memory, so nothing recorded is missing from a report. A missing
+    file is not created. Raises sqlite3.Error if the database cannot be read.
     """
     lo, hi = start_utc.strftime(TS_FMT), end_utc.strftime(TS_FMT)
     flush(wait=True)
     with _lock:
-        conn = _connection()
-        fetched = conn.execute(
-            f"SELECT {', '.join(_COLUMNS)} FROM events WHERE ts_utc >= ? AND ts_utc < ?", (lo, hi)
-        ).fetchall()
-        earliest = conn.execute("SELECT MIN(ts_utc) FROM events").fetchone()[0]
+        if _conn is None and not db_path().exists():
+            # Nothing was ever written here; reading must not create the file.
+            fetched, earliest = [], None
+        else:
+            conn = _connection()
+            fetched = conn.execute(
+                f"SELECT {', '.join(_COLUMNS)} FROM events WHERE ts_utc >= ? AND ts_utc < ?", (lo, hi)
+            ).fetchall()
+            earliest = conn.execute("SELECT MIN(ts_utc) FROM events").fetchone()[0]
         # Taken under _lock too: no write can move an event from _pending to the
         # file between the read above and this snapshot, so none is missed.
         with _pending_lock:

@@ -315,7 +315,8 @@ def _tool_result_failed(result: Any) -> bool:
     """True when a tool result is one of the two error forms: `ERROR: ...` text or a JSON object with an `error` key.
 
     Reads the first text block only. Empty or non-text content is not a failure
-    and never raises.
+    and never raises. Text without `"error"` is not parsed, so most results cost
+    the event loop a substring scan, not a JSON parse.
     """
     try:
         for block in getattr(result, "content", None) or []:
@@ -324,6 +325,8 @@ def _tool_result_failed(result: Any) -> bool:
                 continue
             if text.startswith("ERROR:"):
                 return True
+            if '"error"' not in text:
+                return False
             try:
                 data = json.loads(text)
             except ValueError:
@@ -5413,7 +5416,7 @@ def get_amplify_estimate(
     """Admin only. Estimate the Bullhorn Amplify activities (Chat, Enrich Standard, Match, Transcribe, Present) our usage would equal over a date range. Transcribe and Present are read from Bullhorn for any period; Chat, Enrich and Match start at the result's mcp_tracking_started.
 
     Args:
-        start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
+        start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date. The range is at most 366 days.
         end_date: Last day, YYYY-MM-DD, inclusive. Default: today.
         group_by: Keys to group by, as a list or one comma-separated string, any of day, week, month, user. Default: ["month"].
         timezone: IANA zone name that sets the day boundaries. Default: Europe/Dublin.

@@ -41,7 +41,9 @@ def api():
 
 
 def set_rows(route, rows):
-    route.mock(return_value=httpx.Response(200, json={"data": rows}))
+    """`rows` as the first page; any later page is empty (the reader stops on an empty page)."""
+    route.mock(side_effect=lambda req: httpx.Response(
+        200, json={"data": rows if req.url.params["start"] == "0" else []}))
 
 
 def appt(id, begin_min=0, length=60, loc="Microsoft Teams Meeting", desc=None, uuid="auto", owner=7, day=(2026, 12, 2)):
@@ -110,7 +112,15 @@ class TestTranscribe:
         t = run(client)["totals"]
         assert (t["transcribe"], t["transcribe_meetings"]) == (blocks, 1)
 
+    def test_missing_or_reversed_end_counts_meeting_with_no_activities(self, client, api):
+        no_end = appt(1) | {"dateEnd": None}
+        reversed_end = appt(2, length=-30)
+        set_rows(api.appt, [no_end, reversed_end])
+        t = run(client)["totals"]
+        assert (t["transcribe"], t["transcribe_meetings"]) == (0, 2)
+
     def test_transcribe_future_excluded_by_query(self, client, api):
+        """Bullhorn applies `dateEnd < now`; the reader adds no check of its own, so this pins the clause sent."""
         run(client)
         where = params(api.appt.calls[0])["where"]
         assert f"dateEnd < {int(NOW.timestamp() * 1000)}" in where
@@ -139,10 +149,11 @@ class TestTranscribe:
     def test_transcribe_paging(self, client, api):
         page1 = [appt(i, uuid=f"p{i}") for i in range(1, 501)]
         page2 = [page1[-1], appt(501, uuid="p501")]  # row 500 repeated across pages
+        pages = {"0": page1, "500": page2}
         api.appt.mock(side_effect=lambda req: httpx.Response(
-            200, json={"data": page1 if req.url.params["start"] == "0" else page2}))
+            200, json={"data": pages.get(req.url.params["start"], [])}))
         assert run(client)["totals"]["transcribe_meetings"] == 501
-        assert [params(c)["start"] for c in api.appt.calls] == ["0", "500"]
+        assert [params(c)["start"] for c in api.appt.calls] == ["0", "500", "502"]
         assert all(params(c)["orderBy"] == "id" and params(c)["count"] == "500" for c in api.appt.calls)
 
     def test_page_cap_raises_part_b_too_large(self, client, api):
@@ -151,6 +162,14 @@ class TestTranscribe:
         with pytest.raises(PartBTooLarge):
             run(client)
         assert api.appt.call_count == amplify_estimate.MAX_PAGES
+
+    def test_short_page_that_is_not_the_last_is_followed(self, client, api):
+        # Bullhorn may answer a 500-row request with fewer rows while more remain.
+        pages = {"0": [appt(i) for i in range(1, 201)], "200": [appt(i) for i in range(201, 351)]}
+        api.appt.mock(side_effect=lambda req: httpx.Response(
+            200, json={"data": pages.get(req.url.params["start"], [])}))
+        assert run(client)["totals"]["transcribe_meetings"] == 350
+        assert [params(c)["start"] for c in api.appt.calls] == ["0", "200", "350"]
 
     def test_bullhorn_error_propagates(self, client, api):
         api.send.mock(return_value=httpx.Response(400, json={"errorMessage": "bad"}))
@@ -182,10 +201,11 @@ class TestPresentAndJoin:
     def test_present_paging(self, client, api):
         mk = lambda i: {"id": i, "dateAdded": ms(2026, 12, 3), "user": {"id": 1}}
         page1 = [mk(i) for i in range(1, 501)]
+        pages = {"0": page1, "500": [mk(500), mk(501)]}
         api.send.mock(side_effect=lambda req: httpx.Response(
-            200, json={"data": page1 if req.url.params["start"] == "0" else [mk(500), mk(501)]}))
+            200, json={"data": pages.get(req.url.params["start"], [])}))
         assert run(client)["totals"]["present"] == 1002
-        assert [params(c)["start"] for c in api.send.calls] == ["0", "500"]
+        assert [params(c)["start"] for c in api.send.calls] == ["0", "500", "502"]
 
     def test_user_join_maps_ids_to_email(self, client, api):
         set_rows(api.send, [{"id": i, "dateAdded": ms(2026, 12, 3), "user": {"id": i}} for i in range(1, 151)])
@@ -216,9 +236,10 @@ class TestPresentAndJoin:
         for name in ("appt", "send", "users"):
             route = getattr(api, name)
             route.mock(side_effect=lambda req, n=name, r=route: (order.append(n), httpx.Response(200, json={"data": [
-                {"id": 1, "dateAdded": ms(2026, 12, 3), "user": {"id": 1}}] if n == "send" else []}))[1])
+                {"id": 1, "dateAdded": ms(2026, 12, 3), "user": {"id": 1}}]
+                if n == "send" and req.url.params["start"] == "0" else []}))[1])
         run(client, ["user"])
-        assert order == ["appt", "send", "users"]
+        assert order == ["appt", "send", "send", "users"]
 
 
 # ----- Part A -------------------------------------------------------------------------------

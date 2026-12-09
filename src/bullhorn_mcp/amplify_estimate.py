@@ -42,7 +42,7 @@ NOTES = [
     "Not counted: Enrich Advanced, Audit, Screen, Outreach, Live Transcribe.",
     "Chat counts only MCP tool calls by signed-in users.",
     "Transcribe uses the scheduled length of Teams meetings with a candidate or contact linked, for the organiser only.",
-    "Meetings or sendouts with no user appear as (unknown).",
+    "Meetings or sendouts with no user appear as (unknown); a user with no email in Bullhorn as user:<id>; Enrich Standard and Match from local (stdio) use as (none).",
     "Chat, Enrich Standard and Match have no data before mcp_tracking_started.",
     "Activities only, no prices.",
 ]
@@ -70,22 +70,28 @@ def _from_ms(value: int) -> datetime:
 
 
 def _read_all(client: Any, entity: str, where: str, fields: str) -> list[dict[str, Any]]:
-    """Every row of a query, paged by 500 on id, de-duplicated by id. Raises past MAX_PAGES."""
+    """Every row of a query, de-duplicated by id. Raises past MAX_PAGES requests.
+
+    Asks for 500 rows ordered by id, moves on by the rows actually returned and
+    stops only on an empty page, so a page Bullhorn shortens does not end the read.
+    """
     rows: list[dict[str, Any]] = []
     seen: set[Any] = set()
-    for page in range(MAX_PAGES):
+    start = 0
+    for _ in range(MAX_PAGES):
         result = client.query_with_meta(
-            entity, where, fields=fields, count=PAGE_SIZE, start=page * PAGE_SIZE,
+            entity, where, fields=fields, count=PAGE_SIZE, start=start,
             order_by="id", exclude_deleted=False,
         )
         data = result.get("data") or []
+        if not data:
+            return rows
         for row in data:
             if row.get("id") not in seen:
                 seen.add(row.get("id"))
                 rows.append(row)
-        if len(data) < PAGE_SIZE:
-            return rows
-    raise PartBTooLarge(f"{entity} needs more than {MAX_PAGES} pages of {PAGE_SIZE}")
+        start += len(data)
+    raise PartBTooLarge(f"{entity} needs more than {MAX_PAGES} requests of {PAGE_SIZE} rows")
 
 
 def _is_teams(row: dict[str, Any]) -> bool:
@@ -93,7 +99,10 @@ def _is_teams(row: dict[str, Any]) -> bool:
 
 
 def _blocks(begin: Any, end: Any) -> int:
-    """Half-hour activities for a meeting: 0 under 5 minutes, else ceil(minutes / 30)."""
+    """Half-hour activities for a meeting: 0 under 5 minutes, else ceil(minutes / 30).
+
+    A missing or earlier end gives 0; the meeting is still counted in transcribe_meetings.
+    """
     if not isinstance(begin, int) or not isinstance(end, int):
         return 0
     minutes = (end - begin) / 60000

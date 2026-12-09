@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -137,13 +138,48 @@ class TestCallEvents:
             with pytest.raises(Exception, match="original failure"):
                 _call("get_job", {"job_id": 1})
 
+    def test_middleware_never_writes_sqlite_on_the_event_loop(self, client):
+        """The Chat event is written by an executor thread, never by the loop's own thread."""
+        loop_thread = threading.get_ident()
+        writers = []
+        real_write = amplify_log._write_held
+
+        def spy():
+            writers.append(threading.get_ident())
+            return real_write()
+
+        async def run():
+            async with fastmcp.Client(server.mcp) as c:
+                return await c.call_tool("get_job", {"job_id": 1})
+
+        with patch.object(amplify_log, "_write_held", spy):
+            asyncio.run(run())  # waits for the default executor before returning
+
+        assert writers and loop_thread not in writers
+        assert _facts() == [("(none)", "get_job", "call", 1, 0, None)]
+
+    def test_main_switches_recording_on(self):
+        """main() enables the Amplify log; the autouse fixture's enable() is undone first."""
+        async def fake_enrich(mcp, client):
+            return server._metadata
+
+        amplify_log._reset()
+        assert amplify_log._enabled is False
+        with patch.object(server, "enrich_tool_descriptions", fake_enrich), \
+                patch.object(server, "get_client", return_value=Mock()), \
+                patch.object(server, "_configure_logging"), \
+                patch.object(server, "_transport_mode", "stdio"), \
+                patch.object(server.mcp, "run") as run:
+            server.main()
+
+        assert amplify_log._enabled is True
+        run.assert_called_once_with()
+        assert amplify_log._conn is None
+
     def test_empty_content_counts_as_ok(self):
         assert server._tool_result_failed(SimpleNamespace(content=[])) is False
         assert server._tool_result_failed(SimpleNamespace(content=[SimpleNamespace(type="image")])) is False
         assert server._tool_result_failed(SimpleNamespace(content=None)) is False
-
-
-# ----- T48.2: Enrich Standard events ---------------------------------------------------------
 
 
 class TestCallEventsOverHttp:
@@ -156,6 +192,9 @@ class TestCallEventsOverHttp:
 
         assert json.loads(result.content[0].text)["id"] == 1
         assert _facts() == [("consultant@example.com", "get_job", "call", 1, 0, None)]
+
+
+# ----- T48.2: Enrich Standard events ---------------------------------------------------------
 
 
 class TestEnrichEvents:
@@ -198,6 +237,27 @@ class TestEnrichEvents:
         client.update.side_effect = BullhornAPIError("rejected")
 
         assert call().startswith("ERROR:")
+        assert amplify_rows() == []
+
+    def test_update_whose_read_back_fails_records_nothing(self, meta, mock_session):
+        """Bullhorn took the write but the GET after it failed: the tool reports an error and,
+        as P3 says for any exception, nothing is counted (the fields are not in Enrich Standard)."""
+        from unittest.mock import PropertyMock
+
+        import respx
+
+        from bullhorn_mcp.auth import BullhornAuth
+        from bullhorn_mcp.client import BullhornClient
+
+        auth = Mock(spec=BullhornAuth)
+        type(auth).session = PropertyMock(return_value=mock_session)
+        rest = mock_session.rest_url
+        with respx.mock(assert_all_called=True) as api, \
+                patch.object(server, "get_client", return_value=BullhornClient(auth)):
+            api.post(f"{rest}/entity/JobOrder/5").mock(return_value=httpx.Response(200, json={"changedEntityId": 5}))
+            api.get(f"{rest}/entity/JobOrder/5").mock(return_value=httpx.Response(500, json={"errorMessage": "x"}))
+            assert server.update_job(5, {"title": "T"}).startswith("ERROR:")
+
         assert amplify_rows() == []
 
 
@@ -411,9 +471,11 @@ class TestEndToEnd:
         real = BullhornClient(auth)
         with respx.mock(assert_all_called=True) as api, patch.object(server, "get_client", return_value=real), \
                 patch.object(server, "_transport_mode", "http"):
-            api.get(f"{rest}/query/Appointment").mock(return_value=httpx.Response(200, json={"data": [meeting]}))
-            api.get(f"{rest}/query/Sendout").mock(return_value=httpx.Response(200, json={
-                "data": [{"id": 9, "dateAdded": now_ms - 3600_000, "user": {"id": 7}}]}))
+            sendout = {"id": 9, "dateAdded": now_ms - 3600_000, "user": {"id": 7}}
+            api.get(f"{rest}/query/Appointment").mock(side_effect=lambda req: httpx.Response(
+                200, json={"data": [meeting] if req.url.params["start"] == "0" else []}))
+            api.get(f"{rest}/query/Sendout").mock(side_effect=lambda req: httpx.Response(
+                200, json={"data": [sendout] if req.url.params["start"] == "0" else []}))
             api.get(f"{rest}/query/CorporateUser").mock(return_value=httpx.Response(200, json={
                 "data": [{"id": 7, "email": "CONSULTANT@example.com"}]}))
             with _token("other@example.com"):
