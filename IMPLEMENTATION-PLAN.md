@@ -189,7 +189,7 @@ For per-sprint technical detail, see the individual sprint sections below.
 | Sprint 44 | **COMPLETE** (reviewed, 3 cycles; tagged v0.0.59 at 1,546 tests, 2026-11-20) | CR45: one upload ticket system for any file (tools renamed to `request_file_upload`, `get_file_upload`, `show_upload_box`; `candidate_id` hint becomes `entity` / `entity_id`), new `attach_file` tool for six entities with the `type` label checked against the tenant's file type settings, CV tools refuse non-CV files; plus Sprint 43 carried fixes F1 to F10. FR-24, NFR-9 Amendment, US-53, US-54. 1,526 tests passing, 43 tools. Target v0.0.59. |
 | Sprint 45 | **COMPLETE** (2026-11-24, reviewed 3 cycles, 1,628 tests, tagged v0.0.60, deployed 2026-11-25) | CR49: `create_job` defaults the job start date to today (Irish date) and both job tools store a start date as midnight America/New_York, accepting `YYYY-MM-DD` or epoch ms; `tzdata` added. FR-13 Amendment, US-55. Target v0.0.60. |
 | Sprint 46 | **COMPLETE** (2026-11-25, reviewed 3 cycles, 1,705 tests, tagged v0.0.61, pushed, deployed 2026-12-08, T46.9 passed) | CR50: upload box always offered (F1), file descriptions capped at 500 on every response plus new `get_file_text` tool (F2, tool 44), next_steps follow the hint (F3), `attach_cv` reports type (F4), `attach_file` echoes description (F5), wording (F6), box URI rename (F7). FR-24, FR-15 Amendment, US-56. Target v0.0.61. |
-| Sprint 47 | **BUILT** (2026-12-08, 1,821 tests at the build, 1,943 after review cycle 4's fixes, local commits, **not pushed, not tagged: review STOPPED at the 5-cycle safety valve 2026-12-08, 6 minors open, owner decision needed**) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
+| Sprint 47 | **BUILT** (2026-12-08, 1,821 tests at the build, 1,943 after review cycle 4's fixes, local commits, **not pushed, not tagged: review stopped at the 5-cycle safety valve 2026-12-08; owner resumed it 2026-12-09, cycle 5 minors fixed, cycle 6 pending**) | CR51: Bullhorn API call usage log. Every request to Bullhorn (rest, rest_retry, auth) counted hourly in SQLite by user, tool, endpoint and status; admin-only `get_api_usage` (tool 45). v0.0.62. |
 | Sprint 48 | **PLANNED** (2026-12-08) | CR52: Amplify-equivalent activity estimate. Own SQLite activity log (tool calls, update-tool field counts, MCP shortlists) plus Teams meetings and Sendouts read live from Bullhorn; admin-only `get_amplify_estimate` (tool 46). v0.0.63. |
 
 ### Sprint 15 post-tag regression note
@@ -4797,7 +4797,7 @@ After the owner deploys v0.0.61 and reconnects the connector in Cowork and on th
 
 Previous: Sprint 45's measured count. Planned: about 12 (T46.1) + 12 (T46.2) + 6 (T46.3) + 6 (T46.4) + 4 (T46.5) + 3 (T46.6) + 3 (T46.7) + 1 (T46.8), about 47, plus edited existing tests. **To be measured, not predicted.** Previous: 1,628 (Sprint 45). Added 73 in `tests/test_server_cr50.py` (T46.1/T46.2: 40, T46.3/T46.4/T46.6 hint/T46.7: 22, T46.5/T46.6 wording: 10, T46.8 E2E: 1); about 15 existing tests edited (pins for `written["file"]` type, `attach_file` description, the box URI, the fallback text, the tool count). **Actual: 1,701 passing, 0 failing.** Review cycle 1 fixes removed 1 test and added 5: **1,705 passing, 0 failing.** Tag v0.0.61 after the review cycle.
 
-## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - BUILT 2026-12-08, REVIEW STOPPED at the 5-cycle safety valve (local commits, not pushed, not tagged)
+## Sprint 47: CR51 Bullhorn API call usage log and `get_api_usage` - BUILT 2026-12-08, review stopped at the 5-cycle safety valve, resumed by the owner 2026-12-09 (cycle 5 minors fixed, cycle 6 pending; local commits, not pushed, not tagged)
 
 **Change request:** CR51.md (APPROVED 2026-12-08; owner approved all assumptions; no backup or export in scope)
 **PRD requirement:** FR-25; NFR-8 (one new tool)
@@ -4958,15 +4958,21 @@ Noticed, not changed:
 - M1 on `errors.badCommand` the real entity was hidden and the caller text kept (`search_notes` puts an unchecked filter ID in the path): the answer-reading rule was removed. A name is now stored only once Bullhorn has accepted it in a 2xx request in this process (P5). `client.py` is back to its build state.
 - m1 documents understated when a real entity becomes `{other}`, m2 file-endpoint comment and test body, m3 stale `_unknown_entity` docstring: the text and code they describe were removed.
 
-**Cycle 5 (`ef97af1`): 0 CRITICAL, 0 MODERATE, 6 MINOR. OPEN, not fixed (safety valve).**
+**Cycle 5 (`ef97af1`): 0 CRITICAL, 0 MODERATE, 6 MINOR. Stopped at the safety valve; fixed 2026-12-09 after the owner's decisions below, no behaviour change.**
 - m1: a 2xx on a fixed path adds its words (`token`, `parseToCandidate`, `fileTypeList,clientCorporationFileTypeList`) to `_accepted_names`; the comment says the set only holds real Bullhorn names. Not private data.
 - m2: `test_e2e_caller_text_in_a_tool_argument_is_not_stored` shares one database across its three failure modes, so rounds 2 and 3 prove less than round 1.
 - m3: the README states the rule without the fixed-path exception.
 - m4: CR51.md dropped the "not probed on PUT or POST" note while the claim became absolute. The rule rests on Bullhorn never answering 2xx to a path with a made-up name (the reviewer's read-only GETs found none).
 - m5: the E2E docstring says `errors.badCommand` is the live answer to all its paths; `/search/SecretCo` gets `errors.searchUnknownEntity`.
-- m6: PRD FR-25 / US-57 do not mention `{other}` or the cost of the new rule (a failed request before its names have succeeded in the process is stored as e.g. `search/{other}`). PRD.md was not changed: this is the owner's wording.
+- m6: PRD FR-25 / US-57 do not mention `{other}` or the cost of the new rule (a failed request before its names have succeeded in the process is stored as e.g. `search/{other}`). PRD.md was not changed at the stop: this is the owner's wording.
+- Fixes (2026-12-09): m1 the comment above `_accepted_names` and the `endpoint_family` docstring now say fixed-path words are added too and a caller word equal to an accepted one is stored (code unchanged); m2 each failure mode writes to its own database and the round's status set is asserted (`{"200", "400" | "500" | "error"}`); m3 README states the fixed-path exception; m4 CR51.md states the one assumption (no 2xx for a made-up name), the cycle 5 GET probes, and that PUT, POST and DELETE were not probed; m5 the E2E docstring no longer names a live answer (the 400 body is a stand-in the rule never reads); m6 PRD FR-25 gained one bullet and US-57 one sentence (owner decision 1).
 
-**Questions for the owner:**
+**Owner decisions (2026-12-09), answering the questions below:**
+1. The cycle 4 endpoint rule is accepted. PRD FR-25 / US-57 amended to say so, including its cost (a failed request for a name not yet accepted since startup shows as e.g. `search/{other}`). The owner cares mainly about the total count; the breakdown detail matters much less, so no machinery is added to the rule.
+2. The safety valve is overridden for one more cycle: fix cycle 5's m1 to m6, then run cycle 6 (Fable). If cycle 6 has no CRITICAL and no MODERATE, push and tag v0.0.62; its MINOR findings are logged only, not fixed. If it has any CRITICAL or MODERATE, stop without fixing or pushing.
+3. `search_notes` putting `entity_filter["id"]` in the request path unchecked: to be raised as a separate CR after CR52 (owner, 2026-12-09). Not fixed in this sprint.
+
+**Questions for the owner (answered 2026-12-09, above):**
 1. Accept the endpoint rule from cycle 4 (names stored only after a 2xx in this process; failures before that show `{other}`), and amend FR-25 to say so (m6)? Or prefer another trade-off?
 2. Fix cycle 5's m1 to m5 and run a sixth review, or accept them as logged and push?
 3. `search_notes` passes `entity_filter["id"]` into the request path without checking it is a number (found by cycle 4, outside this sprint). Follow-up CR?

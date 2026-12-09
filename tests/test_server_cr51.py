@@ -735,11 +735,12 @@ class TestEndToEnd:
         ]
         assert json.loads(refused.content[0].text)["error"] == "not_authorized"
 
-    def test_e2e_caller_text_in_a_tool_argument_is_not_stored(self, real_client):
+    def test_e2e_caller_text_in_a_tool_argument_is_not_stored(self, real_client, tmp_path, monkeypatch):
         """Tool arguments reach the request path: the entity of search_entities and
         query_entities, and the filter ID of search_notes (an untyped dict). Neither free text
-        nor a made-up name reaches the table, whether Bullhorn answers 400 `errors.badCommand`
-        (its live answer to these paths, read-only GETs 2026-12-08) or fails some other way."""
+        nor a made-up name reaches the table, whether Bullhorn answers 400 or 500 or no response
+        arrives. The 400 body is a stand-in: the rule never reads it. Each failure mode writes to
+        its own database, so each round's rows are checked on their own."""
         calls = [
             ("search_entities", {"entity": "Candidate/jane.doe@example.com/Secret Co", "query": "id:1"}),
             ("query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}),
@@ -762,8 +763,14 @@ class TestEndToEnd:
                 "errorMessageKey": "errors.badCommand",
             })
 
-        for answer in (bad_command, httpx.Response(500, json={"errorMessage": "Server error"}), httpx.ConnectError("down")):
+        rounds = (
+            (bad_command, "400"),
+            (httpx.Response(500, json={"errorMessage": "Server error"}), "500"),
+            (httpx.ConnectError("down"), "error"),
+        )
+        for i, (answer, failed_status) in enumerate(rounds):
             usage_log._reset()
+            monkeypatch.setenv("BULLHORN_USAGE_DB", str(tmp_path / f"round-{i}.sqlite3"))
             usage_log.enable()
             with respx.mock(assert_all_called=False) as router:
                 router.get(f"{REST}/entity/JobOrder/51437").mock(
@@ -778,7 +785,9 @@ class TestEndToEnd:
             assert any("jane_doe" in p for p in paths) and any("SecretCo" in p for p in paths)
             assert any(p.endswith("/entity/Candidate/JaneDoe/notes") for p in paths)
 
-            endpoints = {r["endpoint"] for r in _rows()}
+            rows = _rows()
+            assert {r["status"] for r in rows} == {"200", failed_status}, rows
+            endpoints = {r["endpoint"] for r in rows}
             assert "entity/JobOrder/{id}" in endpoints
             stored = " ".join(endpoints)
             for text in ("jane", "Jane", "Secret", "Zzz", "example"):

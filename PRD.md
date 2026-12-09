@@ -331,6 +331,7 @@ The MCP shall provide a `people_search_perplexity` tool for finding people (cand
 
 - The server shall record every HTTP request it sends to Bullhorn: REST requests, the retry after a 401, and each authentication/login request (including each regional redirect hop). A request that fails before a response is still recorded, with status `error`.
 - Each record shall carry the UTC hour, the signed-in user (Entra email, lowercased, or `(none)`), the MCP tool that triggered it (or `(none)`), the kind (`rest`, `rest_retry`, `auth`), the HTTP method, the endpoint family with IDs removed (e.g. `search/Candidate`) and the status.
+- A name in the endpoint path shall be stored as written only once Bullhorn has accepted it in a successful (2xx) request since the server started; until then it is stored as `{other}`. Paths that are fixed text in the code (authentication, login, resume parsing, settings) are stored as written. The cost: a failed request for a name not yet accepted since startup shows as, for example, `search/{other}`. It is still counted in the total (CR51, owner 2026-12-09).
 - Records shall be kept indefinitely as hourly counts. History starts at deploy; there is no backfill.
 - `get_api_usage(start_date?, end_date?, group_by?, timezone?)` shall report totals over an inclusive date range (default the last 7 days), grouped by any of hour, day, week (ISO, Monday start), month, user, tool, kind, endpoint and status, in the given timezone (default Europe/Dublin), and shall say when tracking started.
 - Only emails listed in `BULLHORN_USAGE_ADMINS` may call `get_api_usage` over HTTP; any other caller, including one with no token, gets `not_authorized`. Over stdio the tool is allowed.
@@ -619,7 +620,7 @@ As a consultant, I want Claude to see only a short preview of each attached file
 
 **US-57: See how many Bullhorn API calls we make**
 As an admin, I want to ask Claude how many Bullhorn API calls the MCP made over a period, broken down by user, tool or endpoint, so that I can estimate costs if Bullhorn starts charging for API access.
-- **Acceptance**: After a tool call, `get_api_usage` for today shows the Bullhorn requests that call made, attributed to my email and that tool. A caller not listed in `BULLHORN_USAGE_ADMINS` gets a `not_authorized` error.
+- **Acceptance**: After a tool call, `get_api_usage` for today shows the Bullhorn requests that call made, attributed to my email and that tool. The total counts every request; in the endpoint breakdown, a failed request for a name Bullhorn has not yet accepted since startup shows as `{other}` (e.g. `search/{other}`). A caller not listed in `BULLHORN_USAGE_ADMINS` gets a `not_authorized` error.
 
 **US-58: Compare our usage with Amplify pricing**
 As an admin, I want to ask Claude how many Bullhorn Amplify activities our usage would have used over a period, by skill and by consultant, so that I can compare Amplify against our own tooling.

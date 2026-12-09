@@ -54,9 +54,12 @@ _FIXED_PATHS = frozenset({"oauth", "login", "resume", "settings"})
 # the ID). A word in such a path is stored as written only if Bullhorn has
 # accepted it: it is in a request that got a 2xx answer, now or earlier in this
 # process. Until then it is stored as `{other}`. This does not depend on what
-# Bullhorn's error says, so text a caller makes up (`jane_doe`, `SecretCo`)
-# never makes a row of its own, wherever in the path it lands. The set only
-# ever holds real Bullhorn names, so it stays small.
+# Bullhorn's error says, so text a caller makes up (`jane_doe`, `SecretCo`) is
+# stored as `{other}` wherever in the path it lands, unless it equals a word
+# already accepted. It assumes Bullhorn never answers 2xx to a path with a
+# made-up name (seen on GETs; PUT, POST and DELETE not probed). A 2xx on a
+# fixed path adds its words too (e.g. `token`, `parseToCandidate`): fixed text
+# from the code, not caller data. The set stays small.
 _accepted_names: set[str] = set()
 # Sorts lexically in time order, so range filters and MIN() work on the text.
 _HOUR_FMT = "%Y-%m-%dT%H:00Z"
@@ -281,7 +284,8 @@ def endpoint_family(endpoint: str, accepted: bool = False) -> str:
     and Bullhorn has accepted it: `accepted` is true (this request got a 2xx
     answer), or the name was in an earlier request that did. Everything else
     becomes `{other}`. So no record IDs, query values, addresses, phrases or
-    made-up names are stored.
+    made-up names are stored (a word that equals an accepted one, including
+    the words of the fixed paths, is stored as that word).
 
     The cost: a request that fails before any request with the same names has
     succeeded in this process (after a restart, or on an endpoint that never
