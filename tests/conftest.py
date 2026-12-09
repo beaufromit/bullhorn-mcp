@@ -1,7 +1,12 @@
 """Shared test fixtures."""
 
+import asyncio
+import socket
 import sqlite3
-from contextlib import closing
+import threading
+import time
+from contextlib import closing, contextmanager
+from unittest.mock import patch
 
 import pytest
 from bullhorn_mcp.config import BullhornConfig
@@ -49,6 +54,85 @@ def isolated_usage_db(tmp_path, monkeypatch):
     usage_log.enable()
     yield
     usage_log._reset()
+
+
+@pytest.fixture(autouse=True)
+def isolated_amplify_db(tmp_path, monkeypatch):
+    """Point the Amplify activity log (CR52) at a per-test file.
+
+    Separate from the usage fixture above: the two logs share nothing. Tools
+    record events when called, so without this a test that calls one would
+    write to the real database in the home directory. The default path is
+    redirected too, in case a test clears the env var. Recording is switched on
+    for every test (only `main()` does so in the server) and the module state is
+    reset before and after.
+    """
+    from bullhorn_mcp import amplify_log
+
+    amplify_log._reset()
+    monkeypatch.setenv("BULLHORN_AMPLIFY_DB", str(tmp_path / "amplify-activity.sqlite3"))
+    monkeypatch.setattr(amplify_log, "_default_db_path", lambda: tmp_path / "default-amplify-activity.sqlite3")
+    amplify_log.enable()
+    yield
+    amplify_log._reset()
+
+
+def amplify_rows():
+    """Every stored Amplify event as a dict, read through a separate connection that is closed again."""
+    from bullhorn_mcp import amplify_log
+
+    path = amplify_log.db_path()
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(str(path))) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY rowid")]
+
+
+# Localhost HTTP with bearer tokens, shared by test_server_cr51 and test_server_cr52.
+@contextmanager
+def served_over_http(app_server, tokens):
+    """Serve a FastMCP server on localhost with bearer-token auth; yields a call(token, tool, args).
+
+    The listening socket is bound to port 0 here and handed to uvicorn still open,
+    so no other process can take the port between choosing it and using it.
+    """
+    import fastmcp
+    import uvicorn
+    from fastmcp.client.transports import StreamableHttpTransport
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+
+    verifier = StaticTokenVerifier(
+        tokens={t: {"client_id": "c", "scopes": [], "email": email, "sub": t} for t, email in tokens.items()}
+    )
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    with patch.object(app_server, "auth", verifier):
+        srv = uvicorn.Server(uvicorn.Config(app_server.http_app(), log_level="error", ws="none"))
+        thread = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 15
+            while not srv.started:
+                assert thread.is_alive() and time.time() < deadline, "HTTP server did not start"
+                time.sleep(0.05)
+
+            def call(token, tool, args=None):
+                async def run():
+                    transport = StreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", auth=token)
+                    async with fastmcp.Client(transport, timeout=20) as c:
+                        return await asyncio.wait_for(
+                            c.call_tool(tool, args or {}, raise_on_error=False), timeout=20
+                        )
+
+                return asyncio.run(run())
+
+            yield call
+        finally:
+            srv.should_exit = True
+            thread.join(timeout=10)
+            sock.close()
 
 
 @pytest.fixture

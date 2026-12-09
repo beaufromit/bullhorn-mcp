@@ -1,0 +1,241 @@
+"""Amplify-equivalent activity estimate (CR52, FR-26): Part B readers and all the arithmetic.
+
+Part A comes from the MCP's own event log (`amplify_log.read_events`):
+- Chat: 2 per distinct (user, local day) of successful tool calls by signed-in users.
+- Enrich Standard: fields written by updates, divided by 5,000 (never rounded up).
+- Match: 1 per distinct (job, local day). The (job, day) is attributed to the user
+  of its earliest event, so per-user rows always add up to the totals.
+Events from stdio (user `(none)`) count for Enrich and Match, not for Chat.
+
+Part B is read live from Bullhorn:
+- Transcribe: Teams meetings (Appointment) that already ended, with a candidate or
+  contact linked, de-duplicated by appointmentUUID; ceil(minutes / 30) activities,
+  or 0 under 5 minutes. The user is the meeting owner.
+- Present: 2 per Sendout, for the user who sent it.
+
+Dates are cut on the local day in `tz`. Totals are summed before rounding and do not
+depend on `group_by`. This module never imports `usage_log`: the two logs are unrelated.
+"""
+
+import math
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from . import amplify_log
+
+GROUP_KEYS = ("day", "week", "month", "user")
+DEFAULT_GROUP_BY = ["month"]
+MAX_RANGE_DAYS = 366
+MAX_ROWS = 1000
+
+PAGE_SIZE = 500
+MAX_PAGES = 100
+USER_BATCH = 100
+ENRICH_FIELDS_PER_ACTIVITY = 5000
+UNKNOWN = "(unknown)"
+NONE_USER = "(none)"
+_METRICS = ("chat", "enrich_standard_fields", "match", "transcribe", "transcribe_meetings", "present")
+
+NOTES = [
+    "Not counted: Enrich Advanced, Audit, Screen, Outreach, Live Transcribe.",
+    "Chat counts only MCP tool calls by signed-in users.",
+    "Transcribe uses the scheduled length of Teams meetings with a candidate or contact linked, for the organiser only.",
+    "Meetings or sendouts with no user appear as (unknown).",
+    "Chat, Enrich Standard and Match have no data before mcp_tracking_started.",
+    "Activities only, no prices.",
+]
+
+
+class PartBTooLarge(Exception):
+    """A Bullhorn read needed more pages than the cap; no partial report is given."""
+
+
+def _label(instant: datetime, key: str, zone: ZoneInfo) -> str:
+    local = instant.astimezone(zone)
+    if key == "day":
+        return local.strftime("%Y-%m-%d")
+    if key == "week":
+        return local.strftime("%G-W%V")
+    return local.strftime("%Y-%m")
+
+
+def _ms(instant: datetime) -> int:
+    return int(instant.timestamp() * 1000)
+
+
+def _from_ms(value: int) -> datetime:
+    return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+
+
+def _read_all(client: Any, entity: str, where: str, fields: str) -> list[dict[str, Any]]:
+    """Every row of a query, paged by 500 on id, de-duplicated by id. Raises past MAX_PAGES."""
+    rows: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    for page in range(MAX_PAGES):
+        result = client.query_with_meta(
+            entity, where, fields=fields, count=PAGE_SIZE, start=page * PAGE_SIZE,
+            order_by="id", exclude_deleted=False,
+        )
+        data = result.get("data") or []
+        for row in data:
+            if row.get("id") not in seen:
+                seen.add(row.get("id"))
+                rows.append(row)
+        if len(data) < PAGE_SIZE:
+            return rows
+    raise PartBTooLarge(f"{entity} needs more than {MAX_PAGES} pages of {PAGE_SIZE}")
+
+
+def _is_teams(row: dict[str, Any]) -> bool:
+    return "teams" in (row.get("location") or "").lower() or "teams.microsoft.com" in (row.get("description") or "").lower()
+
+
+def _blocks(begin: Any, end: Any) -> int:
+    """Half-hour activities for a meeting: 0 under 5 minutes, else ceil(minutes / 30)."""
+    if not isinstance(begin, int) or not isinstance(end, int):
+        return 0
+    minutes = (end - begin) / 60000
+    return 0 if minutes < 5 else math.ceil(minutes / 30)
+
+
+def _user_ref(obj: Any) -> Any:
+    """('id', n) for a Bullhorn reference, or UNKNOWN when it is missing."""
+    if isinstance(obj, dict) and obj.get("id") is not None:
+        return ("id", obj["id"])
+    return UNKNOWN
+
+
+def _emails(client: Any, ids: set[Any]) -> dict[Any, str]:
+    """CorporateUser id -> lowercased email, in batches. Ids without an email are left out."""
+    found: dict[Any, str] = {}
+    ordered = sorted(ids)
+    for i in range(0, len(ordered), USER_BATCH):
+        batch = ordered[i:i + USER_BATCH]
+        where = "id IN (" + ",".join(str(n) for n in batch) + ")"
+        result = client.query_with_meta(
+            "CorporateUser", where, fields="id,email", count=PAGE_SIZE, start=0,
+            order_by="id", exclude_deleted=False,
+        )
+        for row in result.get("data") or []:
+            email = (row.get("email") or "").strip().lower()
+            if email:
+                found[row.get("id")] = email
+    return found
+
+
+def estimate(
+    client: Any,
+    start: date,
+    end: date,
+    group_by: list[str],
+    tz: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    zone = ZoneInfo(tz)
+    now = now or datetime.now(timezone.utc)
+    keys = list(dict.fromkeys(group_by))
+    lo = datetime.combine(start, time.min, tzinfo=zone).astimezone(timezone.utc)
+    hi = datetime.combine(end + timedelta(days=1), time.min, tzinfo=zone).astimezone(timezone.utc)
+
+    # Each contribution: (instant, user, {metric: amount}). `user` is an email, UNKNOWN or ('id', n).
+    contributions: list[tuple[datetime, Any, dict[str, int]]] = []
+
+    # Part A
+    events, earliest, lost = amplify_log.read_events(lo, hi)
+    events.sort(key=lambda e: e["ts_utc"])
+    chat_seen: set[tuple[str, str]] = set()
+    match_seen: set[tuple[Any, str]] = set()
+    for e in events:
+        instant = datetime.strptime(e["ts_utc"], amplify_log.TS_FMT).replace(tzinfo=timezone.utc)
+        day = _label(instant, "day", zone)
+        if e["kind"] == amplify_log.KIND_CALL:
+            if e["ok"] == 1 and e["user"] != NONE_USER and (e["user"], day) not in chat_seen:
+                chat_seen.add((e["user"], day))
+                contributions.append((instant, e["user"], {"chat": 2}))
+        elif e["kind"] == amplify_log.KIND_FIELDS:
+            contributions.append((instant, e["user"], {"enrich_standard_fields": e["fields"]}))
+        elif e["kind"] == amplify_log.KIND_MATCH:
+            if (e["job_id"], day) not in match_seen:
+                match_seen.add((e["job_id"], day))
+                contributions.append((instant, e["user"], {"match": 1}))
+
+    # Part B: Transcribe
+    lo_ms, hi_ms, now_ms = _ms(lo), _ms(hi), _ms(now)
+    where = (
+        f"dateBegin >= {lo_ms} AND dateBegin < {hi_ms} AND dateEnd < {now_ms} AND isDeleted = false "
+        "AND (candidateReference IS NOT NULL OR clientContactReference IS NOT NULL)"
+    )
+    meetings = _read_all(client, "Appointment", where, "id,appointmentUUID,location,description,dateBegin,dateEnd,owner")
+    meeting_seen: set[Any] = set()
+    for row in meetings:
+        if not _is_teams(row) or not isinstance(row.get("dateBegin"), int):
+            continue
+        uid = row.get("appointmentUUID") or row.get("id")
+        if uid in meeting_seen:
+            continue
+        meeting_seen.add(uid)
+        contributions.append((
+            _from_ms(row["dateBegin"]), _user_ref(row.get("owner")),
+            {"transcribe": _blocks(row["dateBegin"], row.get("dateEnd")), "transcribe_meetings": 1},
+        ))
+
+    # Part B: Present
+    sendouts = _read_all(client, "Sendout", f"dateAdded >= {lo_ms} AND dateAdded < {hi_ms}", "id,dateAdded,user")
+    for row in sendouts:
+        if isinstance(row.get("dateAdded"), int):
+            contributions.append((_from_ms(row["dateAdded"]), _user_ref(row.get("user")), {"present": 2}))
+
+    # User labels (only when grouping by user)
+    emails: dict[Any, str] = {}
+    if "user" in keys:
+        ids = {u[1] for _, u, _ in contributions if isinstance(u, tuple)}
+        emails = _emails(client, ids) if ids else {}
+
+    def user_label(u: Any) -> str:
+        if isinstance(u, tuple):
+            return emails.get(u[1], f"user:{u[1]}")
+        return u
+
+    groups: dict[tuple, dict[str, int]] = defaultdict(lambda: dict.fromkeys(_METRICS, 0))
+    totals = dict.fromkeys(_METRICS, 0)
+    for instant, user, amounts in contributions:
+        key = tuple(user_label(user) if k == "user" else _label(instant, k, zone) for k in keys)
+        for metric, amount in amounts.items():
+            groups[key][metric] += amount
+            totals[metric] += amount
+
+    def metrics(m: dict[str, int]) -> dict[str, Any]:
+        enrich = m["enrich_standard_fields"] / ENRICH_FIELDS_PER_ACTIVITY
+        total = m["chat"] + enrich + m["match"] + m["transcribe"] + m["present"]
+        return {
+            "chat": m["chat"],
+            "enrich_standard": round(enrich, 4),
+            "enrich_standard_fields": m["enrich_standard_fields"],
+            "match": m["match"],
+            "transcribe": m["transcribe"],
+            "transcribe_meetings": m["transcribe_meetings"],
+            "present": m["present"],
+            "total": round(total, 4),
+        }
+
+    all_rows = [dict(zip(keys, key)) | metrics(groups[key]) for key in sorted(groups)]
+    result: dict[str, Any] = {
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "timezone": tz,
+        "group_by": keys,
+        "rows": all_rows[:MAX_ROWS],
+        "totals": metrics(totals),
+        "mcp_tracking_started": (
+            datetime.strptime(earliest, amplify_log.TS_FMT).replace(tzinfo=timezone.utc)
+            .astimezone(zone).strftime("%Y-%m-%d %H:%M") if earliest else None
+        ),
+        "notes": NOTES,
+    }
+    if len(all_rows) > MAX_ROWS:
+        result["truncated"] = True
+    if lost > 0:
+        result["not_counted"] = lost
+    return result

@@ -3,12 +3,8 @@ and the end-to-end flow from a tool call to a usage row (T47.6)."""
 
 import asyncio
 import json
-import socket
 import sqlite3
-import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
@@ -23,7 +19,7 @@ from bullhorn_mcp import call_context, server, usage_log
 from bullhorn_mcp.auth import BullhornAuth
 from bullhorn_mcp.client import BullhornClient
 
-from tests.conftest import USAGE_TOKEN as TOKEN, usage_rows as _rows
+from tests.conftest import USAGE_TOKEN as TOKEN, served_over_http, usage_rows as _rows
 
 REST = "https://rest99.bullhornstaffing.com/rest-services/abc123"
 ADMIN = "Admin@Example.com"
@@ -45,50 +41,6 @@ def _facts(rows=None):
     """Stored rows as (user, tool, kind, method, endpoint, status, count), without the hour."""
     keys = ("user", "tool", "kind", "method", "endpoint", "status", "count")
     return [tuple(r[k] for k in keys) for r in (_rows() if rows is None else rows)]
-
-
-@contextmanager
-def _served_over_http(app_server, tokens):
-    """Serve a FastMCP server on localhost with bearer-token auth; yields a call(token, tool, args).
-
-    The listening socket is bound to port 0 here and handed to uvicorn still open,
-    so no other process can take the port between choosing it and using it.
-    """
-    import uvicorn
-    from fastmcp.client.transports import StreamableHttpTransport
-    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-
-    verifier = StaticTokenVerifier(
-        tokens={t: {"client_id": "c", "scopes": [], "email": email, "sub": t} for t, email in tokens.items()}
-    )
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    with patch.object(app_server, "auth", verifier):
-        srv = uvicorn.Server(uvicorn.Config(app_server.http_app(), log_level="error", ws="none"))
-        thread = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.time() + 15
-            while not srv.started:
-                assert thread.is_alive() and time.time() < deadline, "HTTP server did not start"
-                time.sleep(0.05)
-
-            def call(token, tool, args=None):
-                async def run():
-                    transport = StreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", auth=token)
-                    async with fastmcp.Client(transport, timeout=20) as c:
-                        return await asyncio.wait_for(
-                            c.call_tool(tool, args or {}, raise_on_error=False), timeout=20
-                        )
-
-                return asyncio.run(run())
-
-            yield call
-        finally:
-            srv.should_exit = True
-            thread.join(timeout=10)
-            sock.close()
 
 
 def _seed(hour_utc, user="u@x.com", tool="get_job", kind="rest", method="GET",
@@ -242,7 +194,7 @@ class TestCallContextMiddleware:
             return "ok"
 
         try:
-            with _served_over_http(_probe(probe_tool), {"tok": ADMIN}) as call:
+            with served_over_http(_probe(probe_tool), {"tok": ADMIN}) as call:
                 result = call("tok", "probe_tool")
         finally:
             pool.shutdown(wait=True)
@@ -722,7 +674,7 @@ class TestEndToEnd:
             route = router.get(f"{REST}/entity/JobOrder/51437").mock(
                 return_value=httpx.Response(200, json={"data": {"id": 51437, "title": "Controller"}})
             )
-            with _served_over_http(server.mcp, {"admin-tok": ADMIN, "other-tok": "other@example.com"}) as call:
+            with served_over_http(server.mcp, {"admin-tok": ADMIN, "other-tok": "other@example.com"}) as call:
                 job = call("admin-tok", "get_job", {"job_id": 51437})
                 usage = call("admin-tok", "get_api_usage", {"group_by": ["user", "tool", "endpoint"]})
                 refused = call("other-tok", "get_api_usage", {"group_by": ["user"]})

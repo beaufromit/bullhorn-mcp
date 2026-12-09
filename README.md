@@ -37,7 +37,7 @@ Typical use cases:
 
 ## MCP Tools
 
-45 tools, grouped by family below. Each tool's full parameter and field reference is in its live MCP description (enriched from Bullhorn `/meta` at startup), which is the authoritative interface.
+46 tools, grouped by family below. Each tool's full parameter and field reference is in its live MCP description (enriched from Bullhorn `/meta` at startup), which is the authoritative interface.
 
 ### Read tools
 
@@ -57,6 +57,7 @@ Typical use cases:
 - `get_entity_fields`
 - `get_file_text` (pages the full text of a file whose read preview says `description_truncated`; reads cap each file `description` at 500 characters)
 - `get_api_usage` (admin only: counts the HTTP requests this server sent to Bullhorn, grouped by hour, day, week, month, user, tool, kind, endpoint or status; makes no Bullhorn call)
+- `get_amplify_estimate` (admin only: estimates the Bullhorn Amplify activities our usage would equal over a date range, grouped by day, week, month or user; reads Appointments, Sendouts and users from Bullhorn)
 
 ### Note tools
 
@@ -378,8 +379,9 @@ If the authenticated user cannot be mapped to a Bullhorn `CorporateUser`, create
 | `ENTRA_CLIENT_SECRET`    | HTTP only | Entra app registration client secret                                      |
 | `PERPLEXITY_API_KEY`     | No        | Perplexity API key, needed only by `people_search_perplexity`             |
 | `BULLHORN_MATCH_LOG_DIR` | No        | Directory for the candidate match log, default `~/.local/state/bullhorn-mcp/match-log` |
-| `BULLHORN_USAGE_ADMINS`  | No        | Comma-separated emails allowed to call `get_api_usage` over HTTP. Unset means nobody. Not needed for stdio |
+| `BULLHORN_USAGE_ADMINS`  | No        | Comma-separated emails allowed to call `get_api_usage` and `get_amplify_estimate` over HTTP. Unset means nobody. Not needed for stdio |
 | `BULLHORN_USAGE_DB`      | No        | Path of the API usage database, default `~/.local/state/bullhorn-mcp/api-usage.sqlite3` |
+| `BULLHORN_AMPLIFY_DB`    | No        | Path of the Amplify activity database, default `~/.local/state/bullhorn-mcp/amplify-activity.sqlite3` |
 
 ## Client Configuration
 
@@ -621,6 +623,16 @@ Soft-deleted records that match are flagged in `deleted_matches` but never score
 - **Who can read it.** The `get_api_usage` tool reads the log. Over HTTP the caller's Entra `email` claim (or `preferred_username`) must be in `BULLHORN_USAGE_ADMINS`. These claims are set by the Entra tenant's administrators, so anyone who can change a user's email in the tenant can make that user an admin of this report. The report shows request counts and staff emails only.
 
 This log is separate from the match log.
+
+**Amplify estimate.** `get_amplify_estimate` answers a different question from the API usage log: how many Bullhorn Amplify activities would our usage equal if we used Amplify instead? It has its own SQLite file (`BULLHORN_AMPLIFY_DB`) and never reads the API usage log. Like `get_api_usage`, it is admin only (`BULLHORN_USAGE_ADMINS` over HTTP). The mapping:
+
+- **Chat:** 2 per signed-in user per day with at least one successful tool call.
+- **Enrich Standard:** fields written by `update_job` and `update_record`, divided by 5,000.
+- **Match:** 1 per job per day on which a shortlist created a new JobSubmission.
+- **Transcribe:** 1 per started 30 minutes of a Teams meeting in the Bullhorn calendar with a candidate or contact linked (0 under 5 minutes).
+- **Present:** 2 per Sendout.
+
+Chat, Enrich Standard and Match are counted only from `mcp_tracking_started`, when the server first recorded them. Transcribe and Present are read from Bullhorn for any period.
 
 **Calibration.** `scripts/calibrate_match.py` is read-only. It prints aggregate counts only (population size, how many records hold a generic mailbox, common surname and employer totals) and no records. The totals feed the `u` values in `match_config.json`.
 

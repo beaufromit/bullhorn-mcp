@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 import logging
 import os
 import re
+import sqlite3
 import time
 import httpx
 from importlib import resources as _pkg_resources
@@ -34,7 +35,7 @@ from .fuzzy import score_company_match, categorize_score, score_contact_match
 from .bulk import BulkImporter
 from .identity import resolve_caller, resolve_caller_sub, IdentityResolutionError
 from .descriptions import enrich_tool_descriptions
-from . import call_context, match_log, usage_log
+from . import amplify_estimate, amplify_log, call_context, match_log, usage_log
 from .duplicate_retrieval import match_candidates
 from .duplicates import CandidateProfile, profile_from_fields, profile_from_parse, public_match_result
 from .perplexity import search_people, PerplexityError
@@ -305,8 +306,36 @@ mcp = FastMCP(
 )
 
 
+# CR52: the usage tools are not recorded as Chat, so an admin checking usage does
+# not count as an active consultant.
+_AMPLIFY_UNRECORDED_TOOLS = frozenset({"get_api_usage", "get_amplify_estimate"})
+
+
+def _tool_result_failed(result: Any) -> bool:
+    """True when a tool result is one of the two error forms: `ERROR: ...` text or a JSON object with an `error` key.
+
+    Reads the first text block only. Empty or non-text content is not a failure
+    and never raises.
+    """
+    try:
+        for block in getattr(result, "content", None) or []:
+            text = getattr(block, "text", None)
+            if getattr(block, "type", None) != "text" or not isinstance(text, str):
+                continue
+            if text.startswith("ERROR:"):
+                return True
+            try:
+                data = json.loads(text)
+            except ValueError:
+                return False
+            return isinstance(data, dict) and "error" in data
+    except Exception:
+        return False
+    return False
+
+
 class _CallContextMiddleware(Middleware):
-    """Name the running tool for the usage logs (CR51).
+    """Name the running tool for the usage logs (CR51) and record Chat events (CR52).
 
     Sync tools run in a worker thread that copies the context of the task that
     called them, so the name set here is visible to every Bullhorn request the
@@ -314,11 +343,34 @@ class _CallContextMiddleware(Middleware):
     """
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
-        reset = call_context.current_tool.set(context.message.name)
+        name = context.message.name
+        reset = call_context.current_tool.set(name)
         try:
-            return await call_next(context)
+            try:
+                result = await call_next(context)
+            except Exception:
+                await self._record_call(name, False)
+                raise
+            await self._record_call(name, not _tool_result_failed(result))
+            return result
         finally:
             call_context.current_tool.reset(reset)
+
+    @staticmethod
+    async def _record_call(name: str, ok: bool) -> None:
+        """Hold one Amplify Chat event and flush it off the event loop. Never raises.
+
+        Only a registered tool name is stored (an unknown name is never kept), and
+        the SQLite write runs in a worker thread so the loop never waits on it.
+        """
+        try:
+            if name in _AMPLIFY_UNRECORDED_TOOLS or await mcp.get_tool(name) is None:
+                return
+            amplify_log.record_call(name, ok, write=False)
+            future = asyncio.get_running_loop().run_in_executor(None, amplify_log.flush)
+            future.add_done_callback(lambda f: f.cancelled() or f.exception())
+        except Exception:
+            return
 
 
 mcp.add_middleware(_CallContextMiddleware())
@@ -2033,6 +2085,7 @@ def update_job(job_id: int, fields: dict) -> str:
             except ValueError as e:
                 return _invalid_start_date_error(e, _HINT_UPDATE)
         result = client.update("JobOrder", job_id, resolved)
+        amplify_log.record_fields("update_job", len(resolved))
         return format_response(result)
 
     except (AuthenticationError, BullhornAPIError) as e:
@@ -2092,6 +2145,7 @@ def update_record(entity: str, entity_id: int, fields: dict) -> str:
                 resolved["name"] = computed
 
         result = client.update(entity, entity_id, resolved)
+        amplify_log.record_fields("update_record", len(resolved))
         response = format_response(result)
         if warnings:
             data = json.loads(response)
@@ -4725,6 +4779,8 @@ def shortlist_candidate(
         result = _shortlist_one(
             job_id, candidate_id, resolved_status, resolved_fields, sending_user, client
         )
+        if not result.get("duplicate"):
+            amplify_log.record_match("shortlist_candidate", job_id)
         return format_response(result)
 
     except (AuthenticationError, BullhornAPIError) as e:
@@ -4822,6 +4878,9 @@ def shortlist_candidates(
                     "status": "error",
                     "error": str(e),
                 })
+
+        if created > 0:
+            amplify_log.record_match("shortlist_candidates", job_id)
 
         return format_response({
             "job_id": job_id,
@@ -5260,24 +5319,18 @@ def _usage_admin_error() -> str | None:
     })
 
 
-@mcp.tool()
-def get_api_usage(
-    start_date: str | None = None,
-    end_date: str | None = None,
-    group_by: list[str] | str | None = None,
-    timezone: str = "Europe/Dublin",
-) -> str:
-    """Admin only. Count the HTTP requests this server sent to Bullhorn (not their cost), totalled over a date range and grouped by the keys you choose. The result's tracking_started is the hour counting began, in the chosen timezone; there is no data before it.
+def _parse_report_args(
+    start_date: str | None,
+    end_date: str | None,
+    group_by: list[str] | str | None,
+    timezone: str,
+    valid_keys: tuple[str, ...],
+    default_keys: list[str],
+) -> str | tuple[date, date, list[str]]:
+    """Validate the date, timezone and group_by arguments shared by the report tools.
 
-    Args:
-        start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
-        end_date: Last day, YYYY-MM-DD, inclusive. Default: today.
-        group_by: Keys to group by, as a list or one comma-separated string, any of hour, day, week, month, user, tool, kind, endpoint, status. Default: ["day"].
-        timezone: IANA zone name that sets the day boundaries. Default: Europe/Dublin.
+    Returns an invalid_argument envelope (a str) or the parsed (start, end, keys).
     """
-    refused = _usage_admin_error()
-    if refused:
-        return refused
 
     def invalid(message: str) -> str:
         return format_response({"error": "invalid_argument", "message": message})
@@ -5308,10 +5361,36 @@ def get_api_usage(
     # A single string is taken as one key or a comma-separated list of keys.
     if isinstance(group_by, str):
         group_by = [k.strip() for k in group_by.split(",") if k.strip()]
-    keys = ["day"] if not group_by else group_by
-    bad = [k for k in keys if not isinstance(k, str) or k not in usage_log.GROUP_KEYS]
+    keys = list(default_keys) if not group_by else group_by
+    bad = [k for k in keys if not isinstance(k, str) or k not in valid_keys]
     if bad:
-        return invalid(f"Unknown group_by key(s): {', '.join(repr(k) for k in bad)}. Valid keys: {', '.join(usage_log.GROUP_KEYS)}.")
+        return invalid(f"Unknown group_by key(s): {', '.join(repr(k) for k in bad)}. Valid keys: {', '.join(valid_keys)}.")
+    return start, end, keys
+
+
+@mcp.tool()
+def get_api_usage(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    group_by: list[str] | str | None = None,
+    timezone: str = "Europe/Dublin",
+) -> str:
+    """Admin only. Count the HTTP requests this server sent to Bullhorn (not their cost), totalled over a date range and grouped by the keys you choose. The result's tracking_started is the hour counting began, in the chosen timezone; there is no data before it.
+
+    Args:
+        start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
+        end_date: Last day, YYYY-MM-DD, inclusive. Default: today.
+        group_by: Keys to group by, as a list or one comma-separated string, any of hour, day, week, month, user, tool, kind, endpoint, status. Default: ["day"].
+        timezone: IANA zone name that sets the day boundaries. Default: Europe/Dublin.
+    """
+    refused = _usage_admin_error()
+    if refused:
+        return refused
+
+    parsed = _parse_report_args(start_date, end_date, group_by, timezone, usage_log.GROUP_KEYS, ["day"])
+    if isinstance(parsed, str):
+        return parsed
+    start, end, keys = parsed
 
     try:
         report = usage_log.report(start, end, keys, timezone)
@@ -5320,6 +5399,52 @@ def get_api_usage(
         return format_response({
             "error": "usage_log_unavailable",
             "message": "The API usage log could not be read. Check the server log.",
+        })
+    return format_response(report)
+
+
+@mcp.tool()
+def get_amplify_estimate(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    group_by: list[str] | str | None = None,
+    timezone: str = "Europe/Dublin",
+) -> str:
+    """Admin only. Estimate the Bullhorn Amplify activities (Chat, Enrich Standard, Match, Transcribe, Present) our usage would equal over a date range. Transcribe and Present are read from Bullhorn for any period; Chat, Enrich and Match start at the result's mcp_tracking_started.
+
+    Args:
+        start_date: First day, YYYY-MM-DD, inclusive. Default: 6 days before end_date.
+        end_date: Last day, YYYY-MM-DD, inclusive. Default: today.
+        group_by: Keys to group by, as a list or one comma-separated string, any of day, week, month, user. Default: ["month"].
+        timezone: IANA zone name that sets the day boundaries. Default: Europe/Dublin.
+    """
+    refused = _usage_admin_error()
+    if refused:
+        return refused
+
+    parsed = _parse_report_args(
+        start_date, end_date, group_by, timezone,
+        amplify_estimate.GROUP_KEYS, amplify_estimate.DEFAULT_GROUP_BY,
+    )
+    if isinstance(parsed, str):
+        return parsed
+    start, end, keys = parsed
+    days = (end - start).days + 1
+    if days > amplify_estimate.MAX_RANGE_DAYS:
+        return format_response({
+            "error": "invalid_argument",
+            "message": f"The range is {days} days; at most {amplify_estimate.MAX_RANGE_DAYS} days are allowed.",
+        })
+
+    try:
+        report = amplify_estimate.estimate(get_client(), start, end, keys, timezone)
+    except (AuthenticationError, BullhornAPIError, httpx.HTTPError, amplify_estimate.PartBTooLarge) as e:
+        return format_response({"error": "bullhorn_error", "message": str(e)})
+    except (sqlite3.Error, OSError) as exc:
+        _logger.warning("get_amplify_estimate: reading the activity log failed: %s", exc)
+        return format_response({
+            "error": "amplify_log_unavailable",
+            "message": "The Amplify activity log could not be read. Check the server log.",
         })
     return format_response(report)
 
@@ -5503,6 +5628,9 @@ def main():
     # enrichment included. Not done at import, so a script that imports this
     # module (scripts/measure_descriptions.py) records nothing.
     usage_log.enable()
+    # Same for the Amplify activity log (CR52, as CR51 O1): server-only, so scripts
+    # that import this module record nothing.
+    amplify_log.enable()
     try:
         _metadata = asyncio.run(enrich_tool_descriptions(mcp, get_client()))
     except Exception as exc:
