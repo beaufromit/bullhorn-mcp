@@ -74,6 +74,8 @@ BAD_ENTITY_NAMES = [
     "_Candidate",
     "Cändidate",
     "Candidate\n",
+    # None and 5 reach only in-process callers: over MCP the tool schema refuses a
+    # non-string entity before the function runs.
     None,
     5,
 ]
@@ -331,7 +333,9 @@ class TestGenericToolsEntityNameShape:
 
         assert result["error"] == "invalid_entity"
         if isinstance(entity, str) and entity:
-            assert entity not in json.dumps(result)  # the caller's text is never echoed
+            # the caller's text is never echoed; compare its JSON-escaped form, since
+            # json.dumps escapes non-ASCII letters and newlines
+            assert json.dumps(entity)[1:-1] not in json.dumps(result)
         _nothing_sent(mock_client)
         mock_client.update.assert_not_called()
         mock_client.query_with_meta.assert_not_called()
