@@ -629,7 +629,7 @@ This log is separate from the match log.
 - **Chat:** 2 per signed-in user per day with at least one successful tool call.
 - **Enrich Standard:** fields written by `update_job` and `update_record`, divided by 5,000.
 - **Match:** 1 per job per day on which a shortlist created a new JobSubmission.
-- **Transcribe:** 1 per started 30 minutes of a Teams meeting in the Bullhorn calendar with a candidate or contact linked (0 under 5 minutes).
+- **Transcribe:** 1 per started 30 minutes of a Teams meeting in the Bullhorn calendar with a candidate or contact linked (0 under 5 minutes). Meetings with Dax in the subject (lunch invites) are left out (`transcribe_dax_excluded` shows how many), and one person's overlapping meetings count once.
 - **Present:** 2 per Sendout.
 
 Chat, Enrich Standard and Match are counted only from `mcp_tracking_started`, when the server first recorded them. Transcribe and Present are read from Bullhorn for any period. Grouped by user, a meeting or Sendout with no user shows as `(unknown)`, a user with no email in Bullhorn as `user:<id>`, and Enrich Standard or Match from local (stdio) use as `(none)`.

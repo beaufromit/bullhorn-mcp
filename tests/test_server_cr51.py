@@ -689,24 +689,31 @@ class TestEndToEnd:
 
     def test_e2e_caller_text_in_a_tool_argument_is_not_stored(self, real_client, tmp_path, monkeypatch):
         """Tool arguments reach the request path: the entity of search_entities and
-        query_entities, and the filter ID of search_notes (an untyped dict). Neither free text
-        nor a made-up name reaches the table, whether Bullhorn answers 400 or 500 or no response
-        arrives. The 400 body is a stand-in: the rule never reads it. Each failure mode writes to
-        its own database, so each round's rows are checked on their own."""
-        calls = [
-            ("search_entities", {"entity": "Candidate/jane.doe@example.com/Secret Co", "query": "id:1"}),
-            ("query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}),
+        query_entities, and the filter ID of search_notes (an untyped dict). Since CR53 the
+        badly shaped ones (a name with spaces or a slash, a non-numeric id) are refused before
+        any request, so only the well-formed made-up names (SecretCo, jane_doe) are sent. Neither
+        free text nor a made-up name reaches the table, whether Bullhorn answers 400 or 500 or no
+        response arrives. The 400 body is a stand-in: the rule never reads it. Each failure mode
+        writes to its own database, so each round's rows are checked on their own."""
+        refused = [
+            ("search_entities", {"entity": "Candidate/jane.doe@example.com/Secret Co", "query": "id:1"}, "invalid_entity"),
+            ("query_entities", {"entity": "Zzz Not An Entity 12345", "where": "id=1"}, "invalid_entity"),
+            ("search_notes", {"query": "visa", "entity_filter": {"type": "Candidate", "id": "jane_doe"}}, "invalid_argument"),
+            ("search_notes", {"query": "visa", "entity_filter": {"type": "Candidate", "id": "JaneDoe"}}, "invalid_argument"),
+        ]
+        sent = [
             ("search_entities", {"entity": "SecretCo", "query": "id:1"}),
             ("query_entities", {"entity": "jane_doe", "where": "id=1"}),
-            ("search_notes", {"query": "visa", "entity_filter": {"type": "Candidate", "id": "jane_doe"}}),
-            ("search_notes", {"query": "visa", "entity_filter": {"type": "Candidate", "id": "JaneDoe"}}),
         ]
 
         async def run():
             async with fastmcp.Client(server.mcp) as c:
                 # A real request first, so the real names are accepted as on a running server.
                 await c.call_tool("get_job", {"job_id": 51437})
-                for tool, args in calls:
+                for tool, args, error in refused:
+                    result = await c.call_tool(tool, args, raise_on_error=False)
+                    assert json.loads(result.content[0].text)["error"] == error
+                for tool, args in sent:
                     await c.call_tool(tool, args, raise_on_error=False)
 
         def bad_command(request):
@@ -730,12 +737,13 @@ class TestEndToEnd:
                 )
                 failing = router.route(host="rest99.bullhornstaffing.com").mock(side_effect=answer)
                 asyncio.run(run())
-                assert failing.call_count >= len(calls)
+                assert failing.call_count >= len(sent)
                 paths = [call.request.url.path for call in failing.calls]
 
             # Precondition: the made-up text really was in the request paths.
             assert any("jane_doe" in p for p in paths) and any("SecretCo" in p for p in paths)
-            assert any(p.endswith("/entity/Candidate/JaneDoe/notes") for p in paths)
+            # The refused calls sent nothing (CR53).
+            assert not any("Zzz" in p or "JaneDoe" in p or "jane.doe" in p for p in paths), paths
 
             rows = _rows()
             assert {r["status"] for r in rows} == {"200", failed_status}, rows

@@ -8906,9 +8906,9 @@ class TestSearchEntitiesNoteEmptyIndexWarning:
         assert data["warnings"] == [server._NOTE_INDEX_EMPTY_WARNING]
         mock_client.note_search_returns_results.assert_called_once()
 
-    @pytest.mark.parametrize("entity", ["note", "  Note  "])
+    @pytest.mark.parametrize("entity", ["note"])
     def test_entity_name_match_is_case_and_space_insensitive(self, mock_client, entity):
-        """The agent supplies this string free-form; casing must not lose the warning."""
+        """The agent supplies this string free-form; casing only must not lose the warning (a padded name is refused since CR53)."""
         mock_client.search.return_value = []
         mock_client.note_search_returns_results.return_value = False
 

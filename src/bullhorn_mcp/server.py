@@ -1502,6 +1502,23 @@ def get_job_submissions(
         return f"ERROR: {e}"
 
 
+_ENTITY_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,99}")
+
+
+def _entity_name_error(entity: object) -> str | None:
+    """Return an invalid_entity response unless entity has the shape of a Bullhorn entity name."""
+    if isinstance(entity, str) and _ENTITY_NAME.fullmatch(entity):
+        return None
+    return format_response({
+        "error": "invalid_entity",
+        "message": (
+            "entity must be a Bullhorn entity name: a letter, then letters, digits or "
+            'underscores, at most 100 characters, e.g. "Candidate".'
+        ),
+        "hint": "Use the exact Bullhorn name, such as Candidate, ClientContact or JobOrder.",
+    })
+
+
 @mcp.tool()
 def search_entities(
     entity: str,
@@ -1556,6 +1573,8 @@ def search_entities(
 
     For the full field list of any entity, call get_entity_fields(entity="<Entity>").
     """
+    if (name_error := _entity_name_error(entity)) is not None:
+        return name_error
     try:
         client = get_client()
 
@@ -1629,6 +1648,8 @@ def query_entities(
 
     For the full field list of any entity, call get_entity_fields(entity="<Entity>").
     """
+    if (name_error := _entity_name_error(entity)) is not None:
+        return name_error
     if entity == "Note":
         return format_response({
             "error": "entity_not_queryable",
@@ -2097,10 +2118,11 @@ def update_job(job_id: int, fields: dict) -> str:
 
 @mcp.tool()
 def update_record(entity: str, entity_id: int, fields: dict) -> str:
-    """Update fields on an existing ClientCorporation, ClientContact, or Candidate record.
+    """Update fields on an existing record of any Bullhorn entity type.
+    For JobOrder, use update_job.
 
     Args:
-        entity: "ClientContact", "ClientCorporation", or "Candidate"
+        entity: Entity type (ClientContact, ClientCorporation, Candidate, etc.)
         entity_id: Bullhorn ID of the record to update
         fields: Dictionary of field names (or display labels) and new values.
                 Field labels are resolved to API names automatically.
@@ -2119,6 +2141,8 @@ def update_record(entity: str, entity_id: int, fields: dict) -> str:
 
     For the full field list of any entity, call get_entity_fields(entity="<Entity>").
     """
+    if (name_error := _entity_name_error(entity)) is not None:
+        return name_error
     try:
         # CR10 owner stamping intentionally does not apply here — update_record modifies existing records only.
         client = get_client()
@@ -2217,6 +2241,42 @@ def _note_association(entity: str) -> str:
     read via "clientContactNotes" instead.
     """
     return "clientContactNotes" if entity == "ClientCorporation" else "notes"
+
+
+_RECORD_ID = re.compile(r"[1-9][0-9]{0,9}")
+
+
+def _positive_record_id(value: object) -> int | None:
+    """Return value as an int if it is a record id (1 to 10 ASCII digits, no leading zero), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        value = str(value)
+    if isinstance(value, str) and _RECORD_ID.fullmatch(value):
+        return int(value)
+    return None
+
+
+_NOTE_FILTER_HINT = 'Pass entity_filter={"type": "Candidate", "id": 169020} to search one record\'s notes.'
+
+
+def _note_filter_error(message: str) -> str:
+    return format_response({"error": "invalid_argument", "message": message, "hint": _NOTE_FILTER_HINT})
+
+
+def _check_note_filter(entity_filter: dict | None) -> tuple[str | None, str | None, int | None]:
+    """Return (error_response, type, id). All three None means no filter."""
+    if not entity_filter:  # left out, None or {}
+        return None, None, None
+    ftype = entity_filter.get("type")
+    if not (isinstance(ftype, str) and ftype in _NOTE_TARGET_ENTITIES):
+        return _note_filter_error(
+            "entity_filter type must be one of: " + ", ".join(sorted(_NOTE_TARGET_ENTITIES)) + "."
+        ), None, None
+    record_id = _positive_record_id(entity_filter.get("id"))
+    if record_id is None:
+        return _note_filter_error("entity_filter id must be a positive whole number, e.g. 169020."), None, None
+    return None, ftype, record_id
 
 
 def _strip_cc_telemetry(comments: str) -> tuple[str, list[str]]:
@@ -4563,6 +4623,8 @@ def get_entity_fields(
 
     Returns all fields for any supported entity — use to discover field names before calling update_record, search_entities, query_entities, or create tools.
     """
+    if (name_error := _entity_name_error(entity)) is not None:
+        return name_error
     try:
         metadata = get_metadata()
 
@@ -5033,7 +5095,7 @@ def search_notes(
         query: Keyword to search for in note comments (case-insensitive substring
             when entity_filter is provided; Lucene syntax when searching globally)
         entity_filter: Optional dict to narrow results to notes attached to a
-            specific record. Format: {"type": "Candidate", "id": 169020}.
+            specific record. Format: {"type": "Candidate", "id": 169020}. id is the record's numeric ID.
             Supported types: Candidate, ClientContact, ClientCorporation,
             JobOrder, Placement, Lead, Opportunity.
             When provided, fetches all notes for that record and keyword-filters
@@ -5072,14 +5134,15 @@ def search_notes(
             ),
         })
 
+    filter_error, filter_type, filter_id = _check_note_filter(entity_filter)
+    if filter_error is not None:
+        return filter_error
+
     try:
         client = get_client()
         warnings: list[str] = []
 
-        filter_type = (entity_filter or {}).get("type")
-        filter_id = (entity_filter or {}).get("id")
-
-        if filter_type in _NOTE_TARGET_ENTITIES and filter_id is not None:
+        if filter_type is not None and filter_id is not None:
             # Entity-scoped path: fetch all notes for the record via association
             # endpoint, then keyword-filter in Python. Reliable on all tenants
             # regardless of Lucene index configuration.

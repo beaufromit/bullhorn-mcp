@@ -10,7 +10,9 @@ Events from stdio (user `(none)`) count for Enrich and Match, not for Chat.
 Part B is read live from Bullhorn:
 - Transcribe: Teams meetings (Appointment) that already ended, with a candidate or
   contact linked, de-duplicated by appointmentUUID; ceil(minutes / 30) activities,
-  or 0 under 5 minutes. The user is the meeting owner.
+  or 0 under 5 minutes. The user is the meeting owner. Meetings with Dax in the
+  subject (lunch invites) are left out and counted in `transcribe_dax_excluded`;
+  one owner's overlapping meetings are joined and count as one (touching ones stay apart).
 - Present: 2 per Sendout, for the user who sent it.
 
 Dates are cut on the local day in `tz`. Totals are summed before rounding and do not
@@ -18,6 +20,7 @@ depend on `group_by`. This module never imports `usage_log`: the two logs are un
 """
 
 import math
+import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
@@ -41,7 +44,7 @@ _METRICS = ("chat", "enrich_standard_fields", "match", "transcribe", "transcribe
 NOTES = [
     "Not counted: Enrich Advanced, Audit, Screen, Outreach, Live Transcribe.",
     "Chat counts only MCP tool calls by signed-in users.",
-    "Transcribe uses the scheduled length of Teams meetings with a candidate or contact linked, for the organiser only.",
+    "Transcribe uses the scheduled length of Teams meetings with a candidate or contact linked, for the organiser only. Meetings with Dax in the subject (lunch invites) are left out; one organiser's overlapping meetings count as one.",
     "Meetings or sendouts with no user appear as (unknown); a user with no email in Bullhorn as user:<id>; Enrich Standard and Match from local (stdio) use as (none).",
     "Chat, Enrich Standard and Match have no data before mcp_tracking_started.",
     "Activities only, no prices.",
@@ -96,6 +99,20 @@ def _read_all(client: Any, entity: str, where: str, fields: str) -> list[dict[st
 
 def _is_teams(row: dict[str, Any]) -> bool:
     return "teams" in (row.get("location") or "").lower() or "teams.microsoft.com" in (row.get("description") or "").lower()
+
+
+_DAX_INVITE = re.compile(r"\bdax\b", re.IGNORECASE)  # CR54: lunch invites at Dax Restaurant
+
+
+def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """One owner's (begin, end) spans joined where they overlap. Touching spans stay apart."""
+    joined: list[list[int]] = []
+    for begin, end in sorted(spans):
+        if joined and begin < joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], end)
+        else:
+            joined.append([begin, end])
+    return [(b, e) for b, e in joined]
 
 
 def _blocks(begin: Any, end: Any) -> int:
@@ -176,8 +193,10 @@ def estimate(
         f"dateBegin >= {lo_ms} AND dateBegin < {hi_ms} AND dateEnd < {now_ms} AND isDeleted = false "
         "AND (candidateReference IS NOT NULL OR clientContactReference IS NOT NULL)"
     )
-    meetings = _read_all(client, "Appointment", where, "id,appointmentUUID,location,description,dateBegin,dateEnd,owner")
+    meetings = _read_all(client, "Appointment", where, "id,appointmentUUID,subject,location,description,dateBegin,dateEnd,owner")
     meeting_seen: set[Any] = set()
+    dax_excluded = 0
+    spans_by_owner: dict[Any, list[tuple[int, int]]] = defaultdict(list)
     for row in meetings:
         if not _is_teams(row) or not isinstance(row.get("dateBegin"), int):
             continue
@@ -185,10 +204,18 @@ def estimate(
         if uid in meeting_seen:
             continue
         meeting_seen.add(uid)
-        contributions.append((
-            _from_ms(row["dateBegin"]), _user_ref(row.get("owner")),
-            {"transcribe": _blocks(row["dateBegin"], row.get("dateEnd")), "transcribe_meetings": 1},
-        ))
+        if _DAX_INVITE.search(row.get("subject") or ""):
+            dax_excluded += 1
+            continue
+        owner = _user_ref(row.get("owner"))
+        m_begin, m_end = row["dateBegin"], row.get("dateEnd")
+        if owner == UNKNOWN or not isinstance(m_end, int) or m_end < m_begin:
+            contributions.append((_from_ms(m_begin), owner, {"transcribe": _blocks(m_begin, m_end), "transcribe_meetings": 1}))
+        else:
+            spans_by_owner[owner].append((m_begin, m_end))
+    for owner, spans in spans_by_owner.items():
+        for s_begin, s_end in _merge(spans):
+            contributions.append((_from_ms(s_begin), owner, {"transcribe": _blocks(s_begin, s_end), "transcribe_meetings": 1}))
 
     # Part B: Present
     sendouts = _read_all(client, "Sendout", f"dateAdded >= {lo_ms} AND dateAdded < {hi_ms}", "id,dateAdded,user")
@@ -241,6 +268,7 @@ def estimate(
             datetime.strptime(earliest, amplify_log.TS_FMT).replace(tzinfo=timezone.utc)
             .astimezone(zone).strftime("%Y-%m-%d %H:%M") if earliest else None
         ),
+        "transcribe_dax_excluded": dax_excluded,
         "notes": NOTES,
     }
     if len(all_rows) > MAX_ROWS:

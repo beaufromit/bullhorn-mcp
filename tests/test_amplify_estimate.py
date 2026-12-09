@@ -46,10 +46,11 @@ def set_rows(route, rows):
         200, json={"data": rows if req.url.params["start"] == "0" else []}))
 
 
-def appt(id, begin_min=0, length=60, loc="Microsoft Teams Meeting", desc=None, uuid="auto", owner=7, day=(2026, 12, 2)):
-    begin = ms(*day)
+def appt(id, begin_min=0, length=60, loc="Microsoft Teams Meeting", desc=None, uuid="auto", owner=7, day=(2026, 12, 2),
+         subject=None):
+    begin = ms(*day) + begin_min * MIN
     return {
-        "id": id, "appointmentUUID": f"u{id}" if uuid == "auto" else uuid, "location": loc,
+        "id": id, "appointmentUUID": f"u{id}" if uuid == "auto" else uuid, "subject": subject, "location": loc,
         "description": desc, "dateBegin": begin, "dateEnd": begin + length * MIN,
         "owner": {"id": owner} if owner is not None else None,
     }
@@ -85,7 +86,7 @@ def params(call):
 
 class TestTranscribe:
     def test_transcribe_teams_by_location_any_language(self, client, api):
-        set_rows(api.appt, [appt(1, loc="Microsoft Teams-Besprechung"), appt(2, loc="MS TEAMS")])
+        set_rows(api.appt, [appt(1, loc="Microsoft Teams-Besprechung"), appt(2, loc="MS TEAMS", owner=8)])
         t = run(client)["totals"]
         assert (t["transcribe"], t["transcribe_meetings"]) == (4, 2)
 
@@ -103,7 +104,7 @@ class TestTranscribe:
         assert run(client)["totals"]["transcribe_meetings"] == 1
 
     def test_transcribe_null_uuid_falls_back_to_id(self, client, api):
-        set_rows(api.appt, [appt(1, uuid=None), appt(2, uuid=""), appt(3, uuid=None)])
+        set_rows(api.appt, [appt(1, uuid=None), appt(2, uuid="", owner=8), appt(3, uuid=None, owner=9)])
         assert run(client)["totals"]["transcribe_meetings"] == 3
 
     @pytest.mark.parametrize("minutes,blocks", [(4, 0), (5, 1), (30, 1), (31, 2), (60, 2), (61, 3)])
@@ -137,7 +138,7 @@ class TestTranscribe:
         lo = ms(2026, 12, 1, 0)  # Dublin is UTC in December
         hi = ms(2026, 12, 8, 0)
         assert p["where"].startswith(f"dateBegin >= {lo} AND dateBegin < {hi} AND ")
-        assert p["fields"] == "id,appointmentUUID,location,description,dateBegin,dateEnd,owner"
+        assert p["fields"] == "id,appointmentUUID,subject,location,description,dateBegin,dateEnd,owner"
         assert (p["orderBy"], p["count"], p["start"]) == ("id", "500", "0")
 
     def test_transcribe_null_owner_unknown(self, client, api):
@@ -147,8 +148,8 @@ class TestTranscribe:
         assert api.users.call_count == 0
 
     def test_transcribe_paging(self, client, api):
-        page1 = [appt(i, uuid=f"p{i}") for i in range(1, 501)]
-        page2 = [page1[-1], appt(501, uuid="p501")]  # row 500 repeated across pages
+        page1 = [appt(i, uuid=f"p{i}", owner=i) for i in range(1, 501)]
+        page2 = [page1[-1], appt(501, uuid="p501", owner=501)]  # row 500 repeated across pages
         pages = {"0": page1, "500": page2}
         api.appt.mock(side_effect=lambda req: httpx.Response(
             200, json={"data": pages.get(req.url.params["start"], [])}))
@@ -165,7 +166,7 @@ class TestTranscribe:
 
     def test_short_page_that_is_not_the_last_is_followed(self, client, api):
         # Bullhorn may answer a 500-row request with fewer rows while more remain.
-        pages = {"0": [appt(i) for i in range(1, 201)], "200": [appt(i) for i in range(201, 351)]}
+        pages = {"0": [appt(i, owner=i) for i in range(1, 201)], "200": [appt(i, owner=i) for i in range(201, 351)]}
         api.appt.mock(side_effect=lambda req: httpx.Response(
             200, json={"data": pages.get(req.url.params["start"], [])}))
         assert run(client)["totals"]["transcribe_meetings"] == 350
@@ -180,6 +181,128 @@ class TestTranscribe:
         api.appt.mock(side_effect=httpx.ConnectError("down"))
         with pytest.raises(httpx.HTTPError):
             run(client)
+
+
+# ----- CR54: Dax invites and overlapping meetings ----------------------------------------------
+
+
+class TestTranscribeDaxInvites:
+    @pytest.mark.parametrize("subject", [
+        "The Panel - Dax lunch",
+        "The Panel's annual lunch @ Dax Restaurant - Friday 27th, November",
+        "DAX Industry",
+        "dax",
+        "Dax's lunch",
+    ])
+    def test_dax_subject_excluded(self, client, api, subject):
+        set_rows(api.appt, [appt(1, subject=subject)])
+        r = run(client)
+        assert (r["totals"]["transcribe"], r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (0, 0, 1)
+
+    @pytest.mark.parametrize("subject", ["Call with Daxton", "Addax review", "Daxx"])
+    def test_dax_inside_a_word_kept(self, client, api, subject):
+        set_rows(api.appt, [appt(1, subject=subject)])
+        r = run(client)
+        assert (r["totals"]["transcribe"], r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (2, 1, 0)
+
+    @pytest.mark.parametrize("loc,desc", [
+        ("Dax Restaurant", "Join https://teams.microsoft.com/l/meetup-join/abc"),
+        ("Microsoft Teams Meeting", "Join https://teams.microsoft.com/l/meetup-join/MGQyDaxZ"),
+    ])
+    def test_dax_only_in_location_or_description_kept(self, client, api, loc, desc):
+        set_rows(api.appt, [appt(1, subject="Lunch catch up", loc=loc, desc=desc)])
+        r = run(client)
+        assert (r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (1, 0)
+
+    def test_missing_subject_kept(self, client, api):
+        set_rows(api.appt, [appt(1, subject=None)])
+        r = run(client)
+        assert (r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (1, 0)
+
+    def test_dax_count_after_uuid_dedupe(self, client, api):
+        set_rows(api.appt, [appt(1, uuid="same", subject="Dax lunch"), appt(2, uuid="same", subject="Dax lunch")])
+        r = run(client)
+        assert (r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (0, 1)
+
+    def test_dax_non_teams_not_in_count(self, client, api):
+        set_rows(api.appt, [appt(1, loc="Office", desc=None, subject="Dax lunch")])
+        r = run(client)
+        assert (r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (0, 0)
+
+    def test_dax_removed_before_merge(self, client, api):
+        set_rows(api.appt, [appt(1, begin_min=13 * 60 - 600, length=210, subject="Dax lunch"),
+                            appt(2, begin_min=13 * 60 - 600 + 30, length=30)])
+        r = run(client)
+        assert (r["totals"]["transcribe"], r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (1, 1, 1)
+
+
+class TestTranscribeOverlaps:
+    @pytest.mark.parametrize("spans,expected", [
+        ([(0, 30), (0, 30)], (1, 1)),
+        ([(0, 30), (0, 60)], (2, 1)),
+        ([(0, 60), (15, 30)], (2, 1)),
+        ([(0, 45), (30, 60)], (2, 1)),
+        ([(0, 30), (25, 55)], (2, 1)),
+        ([(0, 20), (20, 40)], (2, 2)),
+        ([(0, 25), (25, 50)], (2, 2)),
+        ([(0, 10), (10, 20)], (2, 2)),
+        ([(0, 20), (20, 40), (40, 60)], (3, 3)),
+        ([(0, 30), (45, 75)], (2, 2)),
+        ([(0, 60), (10, 13)], (2, 1)),
+        ([(0, 3), (2, 6)], (1, 1)),
+    ], ids=[f"row{i}" for i in range(1, 13)])
+    def test_overlap_case_table(self, client, api, spans, expected):
+        set_rows(api.appt, [appt(i, begin_min=b, length=e - b) for i, (b, e) in enumerate(spans, 1)])
+        t = run(client)["totals"]
+        assert (t["transcribe"], t["transcribe_meetings"]) == expected
+
+    def test_overlap_needs_same_owner(self, client, api):
+        set_rows(api.appt, [appt(1, length=30, owner=7), appt(2, length=30, owner=8)])
+        r = run(client, ["user"])
+        assert (r["totals"]["transcribe"], r["totals"]["transcribe_meetings"]) == (2, 2)
+        assert len(r["rows"]) == 2
+
+    def test_unknown_owner_never_joined(self, client, api):
+        set_rows(api.appt, [appt(1, length=30, owner=None), appt(2, length=30, owner=None)])
+        r = run(client, ["user"])
+        assert [(x["user"], x["transcribe"], x["transcribe_meetings"]) for x in r["rows"]] == [("(unknown)", 2, 2)]
+
+    def test_missing_or_reversed_end_never_joined(self, client, api):
+        set_rows(api.appt, [appt(1, length=60), appt(2, begin_min=10, length=-30)])
+        t = run(client)["totals"]
+        assert (t["transcribe"], t["transcribe_meetings"]) == (2, 2)
+        set_rows(api.appt, [appt(1, length=60), appt(2, begin_min=10) | {"dateEnd": None}])
+        t = run(client)["totals"]
+        assert (t["transcribe"], t["transcribe_meetings"]) == (2, 2)
+
+    def test_joined_span_counts_on_day_of_earliest_start(self, client, api):
+        # 23:30 to 00:30 Dublin (UTC in December) and 00:00 to 00:20 the next day.
+        set_rows(api.appt, [
+            appt(1, length=60, day=(2026, 12, 2, 23, 30)),
+            appt(2, length=20, day=(2026, 12, 3, 0, 0)),
+        ])
+        rows = run(client, ["day"])["rows"]
+        assert [(r["day"], r["transcribe"], r["transcribe_meetings"]) for r in rows] == [("2026-12-02", 2, 1)]
+
+    def test_joined_rows_add_up_to_totals(self, client, api):
+        rows = [
+            appt(1, length=60, owner=7), appt(2, begin_min=30, length=60, owner=7),
+            appt(3, length=30, owner=7, day=(2026, 12, 3)), appt(4, length=30, owner=7, day=(2026, 12, 3)),
+            appt(5, length=45, owner=8), appt(6, begin_min=20, length=45, owner=8),
+            appt(7, length=30, owner=8, day=(2026, 12, 4)), appt(8, begin_min=10, length=60, owner=8, day=(2026, 12, 4)),
+        ]
+        set_rows(api.appt, rows)
+        grouped = run(client, ["user", "day"])
+        for metric in ("transcribe", "transcribe_meetings"):
+            assert sum(r[metric] for r in grouped["rows"]) == grouped["totals"][metric]
+        assert grouped["totals"] == run(client, ["month"])["totals"]
+        assert (grouped["totals"]["transcribe"], grouped["totals"]["transcribe_meetings"]) == (3 + 1 + 3 + 3, 4)
+
+    def test_t48_5_example_shape(self, client, api):
+        invites = [appt(i, begin_min=13 * 60, length=210, subject="The Panel - Dax lunch", uuid=f"d{i}") for i in range(1, 6)]
+        set_rows(api.appt, invites + [appt(6, begin_min=13 * 60, length=30)])
+        r = run(client)
+        assert (r["totals"]["transcribe"], r["totals"]["transcribe_meetings"], r["transcribe_dax_excluded"]) == (1, 1, 5)
 
 
 # ----- Present and user join ----------------------------------------------------------------
@@ -365,8 +488,9 @@ class TestOutput:
         event(datetime(2026, 7, 1, 8, 5, 30, tzinfo=timezone.utc), "a@x.com", "call")  # before the range
         event(utc(2), "a@x.com", "call")
         assert run(client)["mcp_tracking_started"] == "2026-07-01 09:05"
+        assert r["transcribe_dax_excluded"] == 0
         text = " ".join(amplify_estimate.NOTES)
-        for word in ("Enrich Advanced", "Audit", "Screen", "Outreach", "Live Transcribe", "(unknown)", "mcp_tracking_started"):
+        for word in ("Enrich Advanced", "Audit", "Screen", "Outreach", "Live Transcribe", "(unknown)", "mcp_tracking_started", "Dax", "overlapping"):
             assert word in text
 
     def test_rows_capped_truncated(self, client, api, monkeypatch):
